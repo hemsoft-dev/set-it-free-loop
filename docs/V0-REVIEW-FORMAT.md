@@ -20,8 +20,9 @@ only. Findings alone set the verdict, and neither score gates merging. Receipts
 keep confidence alongside the verdict but do not store project risk.
 
 The Full-Spectrum Review Summary groups findings into Security, Accuracy, and
-Quality & Maintainability. Its severity table includes critical, high, medium,
-and low counts, with explicit zeros on clean reviews. Numbered findings give
+Quality & Maintainability. Its severity table centers the critical, high,
+medium, and low columns, renders `✅` for zero counts (including in the Total
+row), and shows numeric counts for non-zero findings. Numbered findings give
 source locations and explain the trigger and impact. Review time and token
 usage appear when the session provides them; missing usage is unavailable.
 
