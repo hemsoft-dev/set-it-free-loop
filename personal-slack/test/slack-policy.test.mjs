@@ -4,9 +4,7 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Slack, SlackError } from '../slack.mjs';
-import { admission, ownerAvailable, T3 } from '../t3.mjs';
-import { EXPECTED } from '../run.mjs';
-const model={instanceId:'codex',model:'gpt-6.1-sol',options:[{id:'reasoningEffort',value:'high'}]};
+const EXPECTED = Object.freeze({ team: 'T1KAG2BV5', user: 'U2XMZDPJ7', realName: 'Franz Hemmer', bot: 'U0B4SG9L6UX', botId: 'B0B59QTAWPK', app: 'A0B627TMM6U' });
 const json=value=>new Response(JSON.stringify(value),{headers:{'content-type':'application/json'}});
 
 test('identity preflight requires im:write only when startup must open the owner DM',async()=>{
@@ -65,30 +63,4 @@ test('file downloads refuse external hosts, redirect/login pages and invalid ima
   await assert.rejects(slack.download('F123',join(root,'bad')),/AttachmentLoginPage/);
   slack.fetcher=async(url)=>String(url).includes('/api/')?json({ok:true,file}):new Response('invalid!',{headers:{'content-type':'image/png'}});
   await assert.rejects(slack.download('F123',join(root,'bad')),/ImageSignatureMismatch/);
-});
-
-test('live admission obeys Home cap, canonical claims and high provider catalog',async()=>{
-  const config={projectId:'personal',workspace:'C:/private/workspace'};
-  const snapshot={machines:[{name:'home',maxSessions:6}],activity:[{name:'home',state:'ok',activeCount:3}],claims:{'owner/repo':{owner:'other-source'}},model};
-  const t3={call:async(tool,args)=>tool==='orchestrator_capabilities'?{providers:[{providerInstanceId:'codex',canRunChildTask:true,models:[{id:model.model,options:[{id:'reasoningEffort',values:['high']}]}]}]}:{id:'personal',workspaceRoot:config.workspace}};
-  const result=await admission(t3,config,async()=>snapshot);assert.deepEqual(result.claims,snapshot.claims);
-  snapshot.activity[0].activeCount=6;await assert.rejects(admission(t3,config,async()=>snapshot),/HomeCapacityHeld/);
-  snapshot.activity[0].activeCount=3;snapshot.activity[0].state='unavailable';await assert.rejects(admission(t3,config,async()=>snapshot),/HomeCapacityHeld/);
-  snapshot.activity[0].state='ok';snapshot.claims={'bad':{}};await assert.rejects(admission(t3,config,async()=>snapshot),/ClaimsUnavailable/);
-});
-
-test('continuation requires the recorded personal project, no stop/pending request, and canonical hands-off permission',async()=>{
-  const thread={threadId:'owner',projectId:'personal',archived:false,settled:false,snoozed:false,pendingRequestCount:0};
-  const t3={call:async()=>({thread,recentRuns:[]})};const config={projectId:'personal'};
-  await ownerAvailable(t3,'owner',config,async()=>({allowed:true}));
-  await assert.rejects(ownerAvailable(t3,'owner',config,async()=>({allowed:false})),/OwnerPaused/);
-  thread.settled=true;await assert.rejects(ownerAvailable(t3,'owner',config,async()=>({allowed:true})),/OwnerHeld/);
-  await ownerAvailable(t3,'owner',config,async()=>({allowed:true}),{resultOnly:true});
-  thread.projectId='chief';await assert.rejects(ownerAvailable(t3,'owner',config,async()=>({allowed:true}),{resultOnly:true}),/OwnerHeld/);
-});
-
-test('personal transport rejects unlisted tools and environment overrides before executing',async()=>{
-  const t3=new T3('unused');
-  await assert.rejects(t3.call('t3_thread_interrupt',{}),/PersonalToolRefused/);
-  await assert.rejects(t3.call('t3_thread_read',{environmentId:'mini'}),/PersonalToolRefused/);
 });

@@ -1,0 +1,15 @@
+[Unit]
+Description=Personal Slack DM <-> T3 bridge for Franz (D0CG9JDSVDG)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/node %h/.local/lib/personal-slack/bridge.mjs
+Restart=on-failure
+RestartSec=60
+# 2: config missing, 3: bad token, identity mismatch, or missing scopes. Fix and start by hand.
+RestartPreventExitStatus=2 3
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target
