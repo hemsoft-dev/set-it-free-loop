@@ -200,31 +200,44 @@ export function formatSlackMessage({
   const compact = `${base}\n${buildRefSection(true)}`;
   if (compact.length <= maxChars) return compact;
 
-  // Even target-only exceeds budget: keep Franz's message, all attachment paths, and the full packet path.
-  const minimalLines = ['', openFence];
+  // Even target-only exceeds budget: reserve space for attachment paths and the packet notice first, then budget target excerpts.
+  const fixedTail = [];
   for (const item of linked) {
-    const ref = item.reference;
-    const status = item.complete ? 'complete' : `incomplete (${item.error ?? 'LinkedReadUnavailable'})`;
-    minimalLines.push(`Link: ${ref.url} [channel ${ref.channel}, root ${item.rootTs ?? ref.ts}, ${status}]`);
-    const targetMsg = (item.messages ?? []).find(m => m.ts === ref.ts);
-    if (targetMsg) {
-      const budget = Math.max(200, Math.floor((maxChars - base.length - 600) / Math.max(1, linked.length)));
-      const excerpt = sanitizeForFence(targetMsg.text ?? '', nonce).slice(0, budget);
-      minimalLines.push(`  [${targetMsg.ts} [linked target]] ${targetMsg.user ?? 'unknown'}: ${JSON.stringify(excerpt)}`);
-    }
     for (const lf of item.downloadedFiles ?? []) {
-      minimalLines.push(lf.error
+      fixedTail.push(lf.error
         ? `  Linked attachment unavailable: ${lf.id}: ${lf.error}`
         : `  Linked attachment: ${lf.name ?? lf.id} saved at ${lf.path}`);
     }
   }
-  for (const err of linkedErrors) minimalLines.push(`Link read error: ${err.url ?? '(limit)'} (${err.error})`);
-  minimalLines.push(linkedPacketPath
+  for (const err of linkedErrors) fixedTail.push(`Link read error: ${err.url ?? '(limit)'} (${err.error})`);
+  fixedTail.push(linkedPacketPath
     ? `[Linked reference data truncated to fit T3 limit; full reference JSON saved at ${linkedPacketPath}]`
     : '[Linked reference data truncated to fit T3 limit]');
-  minimalLines.push(closeFence);
-  const minimal = `${base}\n${minimalLines.join('\n')}`;
-  if (minimal.length <= maxChars) return minimal;
-  const trailer = `\n[Truncated${linkedPacketPath ? `; full linked JSON at ${linkedPacketPath}` : ''}]\n${closeFence}`;
-  return minimal.slice(0, Math.max(0, maxChars - trailer.length)) + trailer;
+  fixedTail.push(closeFence);
+  const tailText = fixedTail.join('\n');
+  const headText = `${base}\n\n${openFence}`;
+  const remainingForTargets = Math.max(0, maxChars - headText.length - tailText.length - 4);
+  const perLinkBudget = Math.floor(remainingForTargets / Math.max(1, linked.length));
+  const targetLines = [];
+  for (const item of linked) {
+    const ref = item.reference;
+    const status = item.complete ? 'complete' : `incomplete (${item.error ?? 'LinkedReadUnavailable'})`;
+    const linkHeader = `Link: ${ref.url} [channel ${ref.channel}, root ${item.rootTs ?? ref.ts}, ${status}]`;
+    const targetMsg = (item.messages ?? []).find(m => m.ts === ref.ts);
+    if (!targetMsg) {
+      targetLines.push(linkHeader.slice(0, perLinkBudget));
+      continue;
+    }
+    const prefix = `  [${targetMsg.ts} [linked target]] ${targetMsg.user ?? 'unknown'}: `;
+    const textAllowance = Math.max(0, perLinkBudget - linkHeader.length - prefix.length - 8);
+    let rawExcerpt = sanitizeForFence(targetMsg.text ?? '', nonce);
+    let encoded = JSON.stringify(rawExcerpt);
+    while (encoded.length > textAllowance && rawExcerpt.length > 0) {
+      rawExcerpt = rawExcerpt.slice(0, Math.floor(rawExcerpt.length * 0.7));
+      encoded = JSON.stringify(rawExcerpt);
+    }
+    targetLines.push(`${linkHeader}\n${prefix}${encoded.length <= textAllowance ? encoded : '""'}`);
+  }
+  const minimal = `${headText}\n${targetLines.join('\n')}\n${tailText}`;
+  return minimal.length <= maxChars ? minimal : `${headText}\n${tailText}`.slice(0, maxChars);
 }

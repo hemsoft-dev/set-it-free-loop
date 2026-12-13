@@ -140,13 +140,17 @@ globalThis.fetch = async (url, opts = {}) => {
         if (args.untilDelegatedWorkSettled !== true) {
           return jsonResponse({ jsonrpc: '2.0', id: body.id, error: { code: -32602, message: 'expected untilDelegatedWorkSettled: true' } });
         }
+        if (scenario.waitTimeoutOnce && !scenario._waitTimedOut) {
+          scenario._waitTimedOut = true;
+          return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { status: 'completed', timedOut: true, runId: args.runId } } });
+        }
         const cont = scenario.continuationRuns?.[args.runId];
         return jsonResponse({
           jsonrpc: '2.0', id: body.id,
           result: {
             structuredContent: cont
-              ? { status: 'completed', runId: args.runId, resultRun: { runId: cont, status: 'completed' } }
-              : { status: 'completed', runId: args.runId },
+              ? { status: 'completed', timedOut: false, runId: args.runId, resultRun: { runId: cont, status: 'completed' } }
+              : { status: 'completed', timedOut: false, runId: args.runId },
           },
         });
       }

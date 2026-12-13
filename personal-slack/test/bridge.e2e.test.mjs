@@ -172,6 +172,7 @@ test('restart resumes pending run on its original threadId, follows continuation
   const past = Date.now() - 10 * 60000;
   const old = (s) => slackTsAt(past + s * 1000);
   const { calls, output, state } = await runBridge({
+    waitTimeoutOnce: true,
     continuationRuns: { 'run-orig': 'run-continued' },
     t3Pages: {
       'thread-old': {
