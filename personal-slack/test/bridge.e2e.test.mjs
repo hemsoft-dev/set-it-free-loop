@@ -79,7 +79,9 @@ async function runBridge(scenario, {
   const exited = new Promise((resolve) => child.once('exit', resolve));
 
   if (expectExit !== null) {
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, 5000);
     const code = await exited;
+    clearTimeout(timer);
     assert.equal(code, expectExit, output);
   } else {
     const answered = () => (output.match(/answered \d+\.\d+ \(/g) ?? []).length;
@@ -328,11 +330,11 @@ test('incomplete catch-up holds cursor advancement and duplicate live events at/
       { error: 'service_unavailable' },
     ],
     events: [
-      eventCallback({ ts: old(2), text: 'duplicate below durable cursor' }),
+      eventCallback({ ts: old(2), text: 'duplicate already in done list' }),
     ],
     replies: [{ when: 'newer msg', reply: 'Handled newer.' }],
   }, {
-    savedState: { cursor: old(5), pending: null, inbox: [], threads: {}, done: [] },
+    savedState: { cursor: old(5), pending: null, inbox: [], threads: {}, done: [old(2)] },
     expectDone: 1,
   });
   const sends = calls.filter(c => c.t3 === 't3_thread_send');

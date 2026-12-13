@@ -233,7 +233,8 @@ async function findPostedParts(dm, threadTs, sourceTs, runId, neededParts) {
         channel: dm, ts: threadTs, oldest: sourceTs, inclusive: true, limit: 100, include_all_metadata: true,
         ...(cursor ? { cursor } : {}),
       }));
-    } catch {
+    } catch (e) {
+      if (e instanceof SlackError && e.definite && e.code !== 'ratelimited') throw e;
       throw new SlackError('reconcile_incomplete');
     }
     if (!Array.isArray(page.messages)) throw new SlackError('reconcile_incomplete');
@@ -263,9 +264,6 @@ async function deliverPendingReply(dm, pending, { reconcile = false } = {}) {
   const reply = pending.reply;
   const start = reply.posted ?? 0;
   if (start >= reply.parts.length) return;
-  if (reply.retryAfterAt && Date.now() < reply.retryAfterAt) {
-    throw new SlackError('retry_backoff_active', { definite: false, retryAfter: Math.ceil((reply.retryAfterAt - Date.now()) / 1000) });
-  }
   const needed = new Set();
   for (let i = start; i < reply.parts.length; i++) needed.add(i);
   const alreadyOnSlack = reconcile
@@ -384,6 +382,7 @@ class AuthError extends Error {}
 async function mcp(auth, session, payload) {
   const res = await fetch(auth.mcp_url, {
     method: 'POST',
+    redirect: 'error',
     signal: AbortSignal.timeout(45000),
     headers: {
       Authorization: `Bearer ${auth.access_token}`,
@@ -550,6 +549,9 @@ async function waitAndReadRun(thread, initialRunId) {
 
 function recordProgress(ts, threadTs) {
   state.done.push(ts);
+  if (!threadTs || threadTs === ts) {
+    if (!state.threads[ts]) state.threads[ts] = ts;
+  }
   if (catchUpPending || catchUpIncomplete) return;
   const hasOlderInbox = state.inbox.some((e) => {
     const eRoot = e.thread_ts || e.ts;
@@ -562,13 +564,12 @@ function recordProgress(ts, threadTs) {
     if (!prev || slackTsNewer(ts, prev)) state.threads[threadTs] = ts;
   } else {
     if (slackTsNewer(ts, state.cursor)) state.cursor = ts;
-    if (!state.threads[ts]) state.threads[ts] = ts;
   }
 }
 
 function errorReply(e) {
   const authHelp = usingDefaultChiefAuth
-    ? 'Cannot reach T3 because its sign-in was rejected. Run chief/scripts/t3-mcp-renew.py mini on mini.'
+    ? 'Cannot reach T3 because its sign-in was rejected. Run chief/scripts/t3-mcp-renew.py --force mini on mini.'
     : 'Cannot reach T3 because its sign-in was rejected. Renew the T3 MCP sign-in configured in T3_AUTH_FILE.';
   return {
     outcome: 'failed',
@@ -622,6 +623,11 @@ async function finishPending(dm, identity, { reconcile = true } = {}) {
     saveState();
   }
 
+  if (pending.reply.retryAfterAt && Date.now() < pending.reply.retryAfterAt) {
+    scheduleDeliveryRetry(pending.reply.retryAfterAt - Date.now(), dm, identity);
+    return;
+  }
+
   try {
     await deliverPendingReply(dm, pending, { reconcile });
   } catch (e) {
@@ -661,7 +667,7 @@ async function processInboxEvent(event, dm, identity) {
     await finishPending(dm, identity, { reconcile: true });
     if (state.pending) return;
   }
-  if (isAlreadyProcessed(event.ts, replyThread, state)) {
+  if (state.done.includes(event.ts)) {
     state.inbox = state.inbox.filter((item) => item.ts !== event.ts);
     saveState();
     return;
@@ -899,8 +905,7 @@ async function runBridge() {
             const payload = message.payload;
             if (candidate(payload, identity) && payload.event.channel === dm) {
               const evt = payload.event;
-              const replyThread = evt.thread_ts || evt.ts;
-              if (!isAlreadyProcessed(evt.ts, replyThread, state) && !isQueuedOrPending(evt.ts)) {
+              if (!state.done.includes(evt.ts) && !isQueuedOrPending(evt.ts)) {
                 const item = compactEvent(evt);
                 state.inbox.push(item);
                 try {
