@@ -30,6 +30,7 @@ async function runBridge(scenario, {
   savedState = null,
   rawState = null,
   envExtra = [],
+  envMode = 0o600,
   thread = 'thread-slack-1',
   args = [],
   expectDone = 0,
@@ -48,7 +49,7 @@ async function runBridge(scenario, {
     'T3_PROJECT_ID=proj-personal',
     'T3_AUTH_FILE=t3-mcp.json',
     ...envExtra,
-  ].join('\n'));
+  ].join('\n'), { mode: envMode });
   writeFileSync(join(conf, 'slack-thread'), `${thread}\n`);
   writeFileSync(join(conf, 't3-mcp.json'), JSON.stringify({ mcp_url: 'https://t3.test/mcp', access_token: 'tok' }));
   if (rawState !== null) writeFileSync(join(stateDir, 'bridge.json'), rawState);
@@ -350,6 +351,8 @@ test('doctor and startup fail closed on corrupt state, wrong project, missing T3
 
   await runBridge({}, { rawState: '{corrupt-json', expectExit: 3 });
   await runBridge({}, { rawState: JSON.stringify({ cursor: '1700000000.000000', inbox: {}, done: [], threads: {}, pending: null }), expectExit: 3 });
+  await runBridge({}, { rawState: JSON.stringify({ cursor: '1700000000.000000', inbox: [], done: [], threads: {}, pending: { ts: '1700000001.000000', threadTs: '1700000001.000000', reply: {} } }), expectExit: 3 });
+  await runBridge({}, { envMode: 0o644, args: ['--doctor'], expectExit: 3 });
   await runBridge({ threadProjectId: 'proj-chief' }, { args: ['--doctor'], expectExit: 3 });
   await runBridge({ t3Tools: ['t3_thread_send', 't3_thread_wait'] }, { args: ['--doctor'], expectExit: 3 });
   await runBridge({}, { envExtra: ['SLACK_DM_CHANNEL=DOTHER12345'], args: ['--doctor'], expectExit: 3 });

@@ -16,7 +16,7 @@
 //   ~/.local/state/personal-slack/bridge.json  durable inbox, pending run/reply, watermarks, done log
 //   ~/.local/state/personal-slack/files/    downloaded DM & linked attachments + full linked packets (0600)
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { Slack, SlackError, candidate } from './slack.mjs';
@@ -55,15 +55,21 @@ const MAX_HISTORY_PAGES = 10;
 const FATAL_ERRORS = new Set([
   'IdentityMismatch', 'MissingBotScopes', 'MissingDMOpenScope', 'NotOwnerDM',
   'DMOverrideRefused', 'MissingT3Tools', 'PersonalThreadMismatch', 'CorruptStateFile',
-  'invalid_auth', 'account_inactive', 'token_revoked', 'not_authed',
+  'UnsafeCredentialsMode', 'invalid_auth', 'account_inactive', 'token_revoked', 'not_authed',
 ]);
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const envFile = join(CONF, 'slack.env');
 let env;
-try { env = readEnv(readFileSync(join(CONF, 'slack.env'), 'utf8')); }
-catch { console.error(`missing ${join(CONF, 'slack.env')}`); process.exit(2); }
+try {
+  if (process.platform !== 'win32' && (statSync(envFile).mode & 0o077) !== 0) {
+    console.error(`unsafe permissions on ${envFile}; expected 0600`);
+    process.exit(3);
+  }
+  env = readEnv(readFileSync(envFile, 'utf8'));
+} catch { console.error(`missing ${envFile}`); process.exit(2); }
 
 const botToken = env.SFL_SLACK_BOT_USER_OAUTH_TOKEN;
 const userToken = env.SFL_SLACK_USER_OAUTH_TOKEN;
@@ -121,6 +127,17 @@ function loadState() {
     if (!p || typeof p !== 'object' || Array.isArray(p) || slackTsTicks(p.ts) === null || slackTsTicks(p.threadTs) === null) {
       throw corruptState();
     }
+    if (p.reply !== null && p.reply !== undefined) {
+      const r = p.reply;
+      if (
+        !r || typeof r !== 'object' || Array.isArray(r) ||
+        !['completed', 'failed'].includes(r.outcome) ||
+        !Array.isArray(r.parts) || !r.parts.every((s) => typeof s === 'string') ||
+        !Number.isInteger(r.posted) || r.posted < 0
+      ) {
+        throw corruptState();
+      }
+    }
   }
   return {
     cursor: parsed.cursor,
@@ -132,7 +149,7 @@ function loadState() {
 }
 
 let state;
-let catchUpPending = false;
+let catchUpPending = true;
 let catchUpIncomplete = false;
 let retryTimer = null;
 
@@ -213,7 +230,7 @@ async function findPostedParts(dm, threadTs, sourceTs, runId, neededParts) {
     let page;
     try {
       page = await slackCall(() => slack.api('conversations.replies', {
-        channel: dm, ts: threadTs, limit: 100, include_all_metadata: true,
+        channel: dm, ts: threadTs, oldest: sourceTs, inclusive: true, limit: 100, include_all_metadata: true,
         ...(cursor ? { cursor } : {}),
       }));
     } catch {
@@ -724,13 +741,14 @@ async function catchUp(dm, identity) {
     const floor = slackTsAt(Date.now() - CATCH_UP_MS);
     const topAfter = slackTsNewer(state.cursor, floor) ? state.cursor : floor;
     let allComplete = true;
-    let added = 0;
 
     const hist = await fetchAllPages('conversations.history', {
       channel: dm, oldest: topAfter, inclusive: false, limit: 100,
     });
     if (!hist.complete) allComplete = false;
 
+    const newlyFound = [];
+    const queuedInScan = new Set();
     const rootsToScan = new Map(Object.entries(state.threads));
     for (const m of hist.messages) {
       if (
@@ -740,9 +758,9 @@ async function catchUp(dm, identity) {
         if ((m.reply_count > 0 || m.latest_reply) && !rootsToScan.has(m.ts)) {
           rootsToScan.set(m.ts, floor);
         }
-        if (!isAlreadyProcessed(m.ts, m.thread_ts || m.ts, state) && !isQueuedOrPending(m.ts)) {
-          state.inbox.push(compactEvent(m));
-          added++;
+        if (!isAlreadyProcessed(m.ts, m.thread_ts || m.ts, state) && !isQueuedOrPending(m.ts) && !queuedInScan.has(m.ts)) {
+          queuedInScan.add(m.ts);
+          newlyFound.push(compactEvent(m));
         }
       }
     }
@@ -760,18 +778,26 @@ async function catchUp(dm, identity) {
           historyMessage(m, dm, identity) &&
           slackTsNewer(m.ts, after) &&
           !isAlreadyProcessed(m.ts, threadTs, state) &&
-          !isQueuedOrPending(m.ts)
+          !isQueuedOrPending(m.ts) &&
+          !queuedInScan.has(m.ts)
         ) {
-          state.inbox.push(compactEvent({ ...m, thread_ts: threadTs }));
-          added++;
+          queuedInScan.add(m.ts);
+          newlyFound.push(compactEvent({ ...m, thread_ts: threadTs }));
         }
       }
     }
 
     catchUpIncomplete = !allComplete;
-    if (added) {
-      saveState();
-      log(`catching up on ${added} message(s)${catchUpIncomplete ? ' (scan incomplete; cursor held)' : ''}`);
+    if (newlyFound.length) {
+      const prevLen = state.inbox.length;
+      state.inbox.push(...newlyFound);
+      try {
+        saveState();
+      } catch (err) {
+        state.inbox.length = prevLen;
+        throw err;
+      }
+      log(`catching up on ${newlyFound.length} message(s)${catchUpIncomplete ? ' (scan incomplete; cursor held)' : ''}`);
     }
   } finally {
     catchUpPending = false;
