@@ -23,7 +23,7 @@ import { Slack, SlackError, candidate } from './slack.mjs';
 import { LINK_LIMITS, sourceLinks } from './linked.mjs';
 import { hash, requireThat } from './store.mjs';
 import {
-  readEnv, slackTsNewer, slackTsAt, splitReply, finalReply,
+  readEnv, slackTsTicks, slackTsNewer, slackTsAt, splitReply, finalReply,
   historyMessage, trimTrackedThreads, trimDoneList, isAlreadyProcessed, formatSlackMessage,
 } from './bridge-lib.mjs';
 
@@ -43,8 +43,10 @@ const HOME = homedir();
 const CONF = process.env.PERSONAL_SLACK_CONF || join(HOME, '.config', 'personal-slack');
 const STATE_DIR = process.env.PERSONAL_SLACK_STATE || join(HOME, '.local/state', 'personal-slack');
 const STATE_FILE = join(STATE_DIR, 'bridge.json');
+const DEFAULT_AUTH_FILE = join(HOME, '.config/chief/t3-mcp.json');
 const TURN_LIMIT_MS = Number(process.env.PERSONAL_SLACK_TURN_LIMIT_MS) || 60 * 60 * 1000;
 const WAIT_CHUNK_MS = Number(process.env.PERSONAL_SLACK_WAIT_MS) || 20000;
+const DELIVERY_RETRY_MS = Number(process.env.PERSONAL_SLACK_RETRY_DELIVERY_MS) || 30000;
 const RETRY_S = process.env.PERSONAL_SLACK_RETRY_S
   ? process.env.PERSONAL_SLACK_RETRY_S.split(',').map(Number)
   : [5, 15, 30, 60, 120, 300, 300];
@@ -80,7 +82,8 @@ if (env.SLACK_DM_CHANNEL && env.SLACK_DM_CHANNEL !== EXPECTED.dm) {
   process.exit(3);
 }
 
-const AUTH_FILE = env.T3_AUTH_FILE ? resolve(CONF, env.T3_AUTH_FILE) : join(HOME, '.config/chief/t3-mcp.json');
+const AUTH_FILE = env.T3_AUTH_FILE ? resolve(CONF, env.T3_AUTH_FILE) : DEFAULT_AUTH_FILE;
+const usingDefaultChiefAuth = resolve(AUTH_FILE) === resolve(DEFAULT_AUTH_FILE);
 const threadId = () => {
   try { return readFileSync(join(CONF, 'slack-thread'), 'utf8').trim(); }
   catch { return ''; }
@@ -90,30 +93,48 @@ const slack = new Slack({ botToken, userToken, appToken });
 
 // --- state ------------------------------------------------------------------
 
+function corruptState() {
+  return Object.assign(new Error('CorruptStateFile'), { code: 'CorruptStateFile' });
+}
+
 function loadState() {
   if (!existsSync(STATE_FILE)) {
     return { cursor: slackTsAt(Date.now()), pending: null, inbox: [], threads: {}, done: [] };
   }
   let parsed;
-  try {
-    parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-  } catch {
-    throw Object.assign(new Error('CorruptStateFile'), { code: 'CorruptStateFile' });
+  try { parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8')); }
+  catch { throw corruptState(); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw corruptState();
+  if (typeof parsed.cursor !== 'string' || slackTsTicks(parsed.cursor) === null) throw corruptState();
+  if (!Array.isArray(parsed.inbox) || !parsed.inbox.every(e => e && typeof e === 'object' && slackTsTicks(e.ts) !== null && typeof e.text === 'string')) {
+    throw corruptState();
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw Object.assign(new Error('CorruptStateFile'), { code: 'CorruptStateFile' });
+  if (!Array.isArray(parsed.done) || !parsed.done.every(ts => typeof ts === 'string' && slackTsTicks(ts) !== null)) {
+    throw corruptState();
+  }
+  if (!parsed.threads || typeof parsed.threads !== 'object' || Array.isArray(parsed.threads)) throw corruptState();
+  for (const [root, last] of Object.entries(parsed.threads)) {
+    if (slackTsTicks(root) === null || slackTsTicks(last) === null) throw corruptState();
+  }
+  if (parsed.pending !== null) {
+    const p = parsed.pending;
+    if (!p || typeof p !== 'object' || Array.isArray(p) || slackTsTicks(p.ts) === null || slackTsTicks(p.threadTs) === null) {
+      throw corruptState();
+    }
   }
   return {
-    cursor: parsed.cursor ?? slackTsAt(Date.now()),
-    pending: parsed.pending ?? null,
-    inbox: Array.isArray(parsed.inbox) ? parsed.inbox : [],
-    threads: parsed.threads && typeof parsed.threads === 'object' ? parsed.threads : {},
-    done: Array.isArray(parsed.done) ? parsed.done : [],
+    cursor: parsed.cursor,
+    pending: parsed.pending,
+    inbox: parsed.inbox,
+    threads: parsed.threads,
+    done: parsed.done,
   };
 }
 
 let state;
+let catchUpPending = false;
 let catchUpIncomplete = false;
+let retryTimer = null;
 
 function saveState() {
   state.threads = trimTrackedThreads(state.threads);
@@ -208,6 +229,9 @@ async function findPostedParts(dm, threadTs, sourceTs, runId) {
 
 async function deliverPendingReply(dm, pending, { reconcile = false } = {}) {
   const reply = pending.reply;
+  if (reply.retryAfterAt && Date.now() < reply.retryAfterAt) {
+    throw new SlackError('retry_backoff_active', { definite: false, retryAfter: Math.ceil((reply.retryAfterAt - Date.now()) / 1000) });
+  }
   const alreadyOnSlack = reconcile
     ? await findPostedParts(dm, pending.threadTs, pending.ts, pending.runId)
     : new Set();
@@ -237,10 +261,11 @@ async function deliverPendingReply(dm, pending, { reconcile = false } = {}) {
           await sleep(Math.max(1, Math.min(e.retryAfter || 5, 60)) * 1000 + 100);
           continue;
         }
-        throw e; // Never blindly resend chat.postMessage on uncertain transport errors; reconcile first.
+        throw e; // Never blindly resend chat.postMessage on uncertain transport errors; reconcile after settle.
       }
     }
     reply.posted = i + 1;
+    reply.retryAfterAt = null;
     saveState();
   }
 }
@@ -397,21 +422,48 @@ async function verifyT3Thread(thread) {
   return t;
 }
 
+async function findAcceptedRun(thread, sourceTs) {
+  const page = await retrying('t3_thread_read', {
+    threadId: thread, view: 'messages', limit: 100, maxCharsPerItem: 2000,
+  });
+  const marker = `ts ${sourceTs}`;
+  for (const item of page.items ?? []) {
+    if (
+      item.type === 'user_message' &&
+      typeof item.text === 'string' &&
+      item.text.startsWith('[Slack DM, Franz,') &&
+      item.text.includes(marker) &&
+      item.runId
+    ) {
+      return item.runId;
+    }
+  }
+  return null;
+}
+
 async function waitAndReadRun(thread, initialRunId) {
   const deadline = Date.now() + TURN_LIMIT_MS;
   let waitRes;
   let activeRunId = initialRunId;
   for (;;) {
-    waitRes = await retrying('t3_thread_wait', { threadId: thread, runId: activeRunId, timeoutMs: WAIT_CHUNK_MS });
-    if (waitRes.resultRun) activeRunId = waitRes.resultRun;
-    else if (waitRes.runId) activeRunId = waitRes.runId;
-    if (['completed', 'failed', 'cancelled', 'interrupted', 'rolled_back'].includes(waitRes.status)) break;
-    if (Date.now() > deadline) {
-      return { outcome: 'failed', runId: activeRunId, text: 'Still working on this after an hour. Please check in later for the result.' };
+    waitRes = await retrying('t3_thread_wait', {
+      threadId: thread, runId: activeRunId, timeoutMs: WAIT_CHUNK_MS, untilDelegatedWorkSettled: true,
+    });
+    const settled = typeof waitRes.resultRun === 'object' && waitRes.resultRun ? waitRes.resultRun : null;
+    const nextRunId = typeof waitRes.resultRun === 'string'
+      ? waitRes.resultRun
+      : settled?.runId ?? waitRes.runId;
+    if (nextRunId) activeRunId = nextRunId;
+    const effectiveStatus = settled?.status ?? waitRes.status;
+    if (['completed', 'failed', 'cancelled', 'interrupted', 'rolled_back'].includes(effectiveStatus)) {
+      if (effectiveStatus !== 'completed') {
+        return { outcome: 'failed', runId: activeRunId, text: `Turn ended (${effectiveStatus}). Please send your message again.` };
+      }
+      break;
     }
-  }
-  if (waitRes.status !== 'completed') {
-    return { outcome: 'failed', runId: activeRunId, text: `Turn ended (${waitRes.status}). Please send your message again.` };
+    if (Date.now() > deadline) {
+      return { outcome: 'failed', runId: activeRunId, text: 'Still running on T3 after an hour; check the T3 thread directly for the final output.' };
+    }
   }
   const runIds = new Set([activeRunId, initialRunId]);
   let before;
@@ -466,7 +518,7 @@ async function waitAndReadRun(thread, initialRunId) {
 
 function recordProgress(ts, threadTs) {
   state.done.push(ts);
-  if (catchUpIncomplete) return;
+  if (catchUpPending || catchUpIncomplete) return;
   const hasOlderInbox = state.inbox.some((e) => {
     const eRoot = e.thread_ts || e.ts;
     if (threadTs && threadTs !== ts) return eRoot === threadTs && slackTsNewer(ts, e.ts);
@@ -483,35 +535,56 @@ function recordProgress(ts, threadTs) {
 }
 
 function errorReply(e) {
+  const authHelp = usingDefaultChiefAuth
+    ? 'Cannot reach T3 because its sign-in was rejected. Run chief/scripts/t3-mcp-renew.py mini on mini.'
+    : 'Cannot reach T3 because its sign-in was rejected. Renew the T3 MCP sign-in configured in T3_AUTH_FILE.';
   return {
     outcome: 'failed',
-    text: e instanceof AuthError
-      ? 'Cannot reach T3 because its sign-in was rejected. Run chief/scripts/t3-mcp-renew.py on mini.'
-      : 'Could not reach T3. Please send your message again later.',
+    text: e instanceof AuthError ? authHelp : 'Could not reach T3. Please send your message again later.',
   };
 }
 
-const handled = new Set();
 let chain = Promise.resolve();
 const enqueue = (fn) => { chain = chain.then(fn).catch((e) => log('queue:', e.message)); };
 
-async function finishPending(dm, { reconcile = true } = {}) {
+function scheduleDeliveryRetry(delayMs, dm, identity) {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    enqueue(() => drainInbox(dm, identity));
+  }, Math.max(100, delayMs));
+}
+
+async function finishPending(dm, identity, { reconcile = true } = {}) {
   const pending = state.pending;
   if (!pending) return;
-  handled.add(pending.ts);
   const targetThread = pending.threadId || threadId();
+
   if (!pending.reply) {
     let reply;
     try {
-      reply = targetThread
-        ? await waitAndReadRun(targetThread, pending.runId)
-        : { outcome: 'failed', runId: pending.runId, text: 'Slack assistant thread is not configured yet.' };
+      if (!targetThread) {
+        reply = { outcome: 'failed', runId: pending.runId ?? `local-${pending.ts}`, text: 'Slack assistant thread is not configured yet.' };
+      } else {
+        if (!pending.runId) {
+          const recovered = await findAcceptedRun(targetThread, pending.ts);
+          if (recovered) {
+            pending.runId = recovered;
+            saveState();
+          } else {
+            reply = { outcome: 'failed', runId: `uncertain-${pending.ts}`, text: 'T3 send status was uncertain after a crash; please resend if not already running.' };
+          }
+        }
+        if (!reply) {
+          reply = await waitAndReadRun(targetThread, pending.runId);
+        }
+      }
     } catch (e) {
       log(`resume ${pending.ts}: ${e.message}`);
-      reply = { ...errorReply(e), runId: pending.runId };
+      reply = { ...errorReply(e), runId: pending.runId ?? `err-${pending.ts}` };
     }
     if (reply.runId) pending.runId = reply.runId;
-    pending.reply = { outcome: reply.outcome, parts: splitReply(reply.text), posted: 0 };
+    pending.reply = { outcome: reply.outcome, parts: splitReply(reply.text), posted: 0, retryAfterAt: null };
     saveState();
   }
 
@@ -519,7 +592,16 @@ async function finishPending(dm, { reconcile = true } = {}) {
     await deliverPendingReply(dm, pending, { reconcile });
   } catch (e) {
     log(`reply delivery deferred for ${pending.ts}: ${e.code ?? e.message}`);
-    if (!(e instanceof SlackError && e.definite)) return; // keep state.pending intact for retry on reconnect/restart
+    const permanent = e instanceof SlackError && e.definite && e.code !== 'ratelimited';
+    if (!permanent) {
+      const waitMs = e instanceof SlackError && e.code === 'ratelimited'
+        ? Math.max(DELIVERY_RETRY_MS, (e.retryAfter || 30) * 1000)
+        : DELIVERY_RETRY_MS;
+      pending.reply.retryAfterAt = Date.now() + waitMs;
+      saveState();
+      scheduleDeliveryRetry(waitMs, dm, identity);
+      return;
+    }
     await react(dm, pending.ts, 'hourglass_flowing_sand', true);
     await react(dm, pending.ts, 'x');
     state.inbox = state.inbox.filter((item) => item.ts !== pending.ts);
@@ -542,15 +624,14 @@ async function finishPending(dm, { reconcile = true } = {}) {
 async function processInboxEvent(event, dm, identity) {
   const replyThread = event.thread_ts || event.ts;
   if (state.pending) {
-    await finishPending(dm, { reconcile: true });
-    if (state.pending) return; // reply delivery still pending retry
+    await finishPending(dm, identity, { reconcile: true });
+    if (state.pending) return;
   }
   if (isAlreadyProcessed(event.ts, replyThread, state)) {
     state.inbox = state.inbox.filter((item) => item.ts !== event.ts);
     saveState();
     return;
   }
-  handled.add(event.ts);
   await react(dm, event.ts, 'hourglass_flowing_sand');
   let reply;
   let usedThread = '';
@@ -562,12 +643,26 @@ async function processInboxEvent(event, dm, identity) {
     const files = await downloadDirectFiles(event);
     const { linked, linkedErrors, linkedIgnored, linkedPacketPath } = await readLinkedReferences(event, identity);
     const text = formatSlackMessage({ event, dm, files, linked, linkedErrors, linkedIgnored, linkedPacketPath });
-    const sent = await retrying('t3_thread_send', {
-      threadId: thread, message: text, mode: 'queue', clientRequestId: `slack-${event.ts}`,
-    });
+    // Persist pending BEFORE sending so an interrupted/uncertain T3 send reconciles rather than replaying across OAuth renewal.
+    state.pending = { ts: event.ts, threadTs: replyThread, threadId: thread, runId: null, reply: null };
+    saveState();
+    let sent;
+    try {
+      sent = await tool('t3_thread_send', {
+        threadId: thread, message: text, mode: 'queue', clientRequestId: `slack-${event.ts}`,
+      });
+    } catch (sendErr) {
+      if (sendErr instanceof AuthError) throw sendErr;
+      const recovered = await findAcceptedRun(thread, event.ts).catch(() => null);
+      if (recovered) {
+        sent = { runId: recovered };
+      } else {
+        throw sendErr;
+      }
+    }
     if (!sent.runId) throw new Error('T3 returned no run id');
     usedRunId = sent.runId;
-    state.pending = { ts: event.ts, threadTs: replyThread, threadId: thread, runId: sent.runId, reply: null };
+    state.pending.runId = sent.runId;
     saveState();
     reply = await waitAndReadRun(thread, sent.runId);
     if (reply.runId) {
@@ -581,78 +676,87 @@ async function processInboxEvent(event, dm, identity) {
   if (!state.pending) {
     state.pending = { ts: event.ts, threadTs: replyThread, threadId: usedThread, runId: usedRunId, reply: null };
   }
-  state.pending.reply = { outcome: reply.outcome, parts: splitReply(reply.text), posted: 0 };
+  if (!state.pending.runId) state.pending.runId = usedRunId;
+  state.pending.reply = { outcome: reply.outcome, parts: splitReply(reply.text), posted: 0, retryAfterAt: null };
   saveState();
-  await finishPending(dm, { reconcile: false });
+  await finishPending(dm, identity, { reconcile: false });
 }
 
 async function drainInbox(dm, identity) {
   if (state.pending) {
-    await finishPending(dm, { reconcile: true });
+    await finishPending(dm, identity, { reconcile: true });
     if (state.pending) return;
   }
   while (state.inbox.length) {
     state.inbox.sort((a, b) => (slackTsNewer(a.ts, b.ts) ? 1 : slackTsNewer(b.ts, a.ts) ? -1 : 0));
     const next = state.inbox[0];
     await processInboxEvent(next, dm, identity);
-    if (state.pending) return; // deferred reply; wait for reconnect
+    if (state.pending) return;
   }
 }
 
 // --- catch-up ---------------------------------------------------------------
 
 async function catchUp(dm, identity) {
-  if (state.pending) {
-    await finishPending(dm, { reconcile: true });
-    if (state.pending) return;
-  }
-  const floor = slackTsAt(Date.now() - CATCH_UP_MS);
-  const topAfter = slackTsNewer(state.cursor, floor) ? state.cursor : floor;
-  let allComplete = true;
-  let added = 0;
-
-  const hist = await fetchAllPages('conversations.history', {
-    channel: dm, oldest: topAfter, inclusive: false, limit: 100,
-  });
-  if (!hist.complete) allComplete = false;
-
-  for (const m of hist.messages) {
-    if (
-      historyMessage(m, dm, identity) &&
-      slackTsNewer(m.ts, topAfter) &&
-      !isAlreadyProcessed(m.ts, m.thread_ts || m.ts, state) &&
-      !isQueuedOrPending(m.ts)
-    ) {
-      state.inbox.push(compactEvent(m));
-      added++;
+  try {
+    if (state.pending) {
+      await finishPending(dm, identity, { reconcile: true });
+      if (state.pending) return;
     }
-  }
+    const floor = slackTsAt(Date.now() - CATCH_UP_MS);
+    const topAfter = slackTsNewer(state.cursor, floor) ? state.cursor : floor;
+    let allComplete = true;
+    let added = 0;
 
-  for (const [rootTs, lastTs] of Object.entries(state.threads)) {
-    const after = slackTsNewer(lastTs, floor) ? lastTs : floor;
-    const replies = await fetchAllPages('conversations.replies', {
-      channel: dm, ts: rootTs, oldest: after, inclusive: false, limit: 100,
+    const hist = await fetchAllPages('conversations.history', {
+      channel: dm, oldest: topAfter, inclusive: false, limit: 100,
     });
-    if (!replies.complete) allComplete = false;
-    for (const m of replies.messages) {
-      if (m.ts === rootTs) continue;
-      const threadTs = m.thread_ts ?? rootTs;
+    if (!hist.complete) allComplete = false;
+
+    const rootsToScan = new Map(Object.entries(state.threads));
+    for (const m of hist.messages) {
       if (
         historyMessage(m, dm, identity) &&
-        slackTsNewer(m.ts, after) &&
-        !isAlreadyProcessed(m.ts, threadTs, state) &&
-        !isQueuedOrPending(m.ts)
+        slackTsNewer(m.ts, topAfter)
       ) {
-        state.inbox.push(compactEvent({ ...m, thread_ts: threadTs }));
-        added++;
+        if ((m.reply_count > 0 || m.latest_reply) && !rootsToScan.has(m.ts)) {
+          rootsToScan.set(m.ts, floor);
+        }
+        if (!isAlreadyProcessed(m.ts, m.thread_ts || m.ts, state) && !isQueuedOrPending(m.ts)) {
+          state.inbox.push(compactEvent(m));
+          added++;
+        }
       }
     }
-  }
 
-  catchUpIncomplete = !allComplete;
-  if (added) {
-    saveState();
-    log(`catching up on ${added} message(s)${catchUpIncomplete ? ' (scan incomplete; cursor held)' : ''}`);
+    for (const [rootTs, lastTs] of rootsToScan.entries()) {
+      const after = slackTsNewer(lastTs, floor) ? lastTs : floor;
+      const replies = await fetchAllPages('conversations.replies', {
+        channel: dm, ts: rootTs, oldest: after, inclusive: false, limit: 100,
+      });
+      if (!replies.complete) allComplete = false;
+      for (const m of replies.messages) {
+        if (m.ts === rootTs) continue;
+        const threadTs = m.thread_ts ?? rootTs;
+        if (
+          historyMessage(m, dm, identity) &&
+          slackTsNewer(m.ts, after) &&
+          !isAlreadyProcessed(m.ts, threadTs, state) &&
+          !isQueuedOrPending(m.ts)
+        ) {
+          state.inbox.push(compactEvent({ ...m, thread_ts: threadTs }));
+          added++;
+        }
+      }
+    }
+
+    catchUpIncomplete = !allComplete;
+    if (added) {
+      saveState();
+      log(`catching up on ${added} message(s)${catchUpIncomplete ? ' (scan incomplete; cursor held)' : ''}`);
+    }
+  } finally {
+    catchUpPending = false;
   }
   await drainInbox(dm, identity);
 }
@@ -700,7 +804,11 @@ async function runBridge() {
 
   let stopped = false;
   let socket = null;
-  const stop = () => { stopped = true; try { socket?.close(); } catch { /* ignore */ } };
+  const stop = () => {
+    stopped = true;
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    try { socket?.close(); } catch { /* ignore */ }
+  };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
 
@@ -725,14 +833,15 @@ async function runBridge() {
           try { message = JSON.parse(ev.data); }
           catch { return; }
           if (message.type === 'hello') {
-            if (message.connection_info?.app_id !== identity.app) {
-              log('hello app_id mismatch; closing socket');
+            if (message.connection_info?.app_id !== identity.app || message.num_connections !== 1) {
+              log(`hello rejected (app=${message.connection_info?.app_id}, consumers=${message.num_connections}); closing socket`);
               socket.close();
               return;
             }
             hello = true;
             clearTimeout(deadline);
-            log(`connected to Slack Socket Mode (consumers=${message.num_connections ?? '?'})`);
+            log(`connected to Slack Socket Mode (consumers=${message.num_connections})`);
+            catchUpPending = true;
             enqueue(() => catchUp(dm, identity));
             return;
           }
@@ -748,10 +857,12 @@ async function runBridge() {
               const evt = payload.event;
               const replyThread = evt.thread_ts || evt.ts;
               if (!isAlreadyProcessed(evt.ts, replyThread, state) && !isQueuedOrPending(evt.ts)) {
+                const item = compactEvent(evt);
+                state.inbox.push(item);
                 try {
-                  state.inbox.push(compactEvent(evt));
                   saveState();
                 } catch (err) {
+                  state.inbox = state.inbox.filter((x) => x.ts !== item.ts);
                   log(`state save failed before ACK: ${err.message}`);
                   socket.close();
                   return;

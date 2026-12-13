@@ -53,6 +53,7 @@ test('historyMessage admits only verified Franz DM messages and file_share', () 
   assert.equal(historyMessage({ ...base, bot_id: 'B123' }, 'D0CG9JDSVDG', IDENTITY), false);
   assert.equal(historyMessage({ ...base, hidden: true }, 'D0CG9JDSVDG', IDENTITY), false);
   assert.equal(historyMessage({ ...base, subtype: 'message_changed' }, 'D0CG9JDSVDG', IDENTITY), false);
+  assert.equal(historyMessage({ ...base, edited: { user: 'U2XMZDPJ7', ts: '1794419655.000001' } }, 'D0CG9JDSVDG', IDENTITY), false);
   assert.equal(historyMessage({ ...base, channel: 'COTHER' }, 'D0CG9JDSVDG', IDENTITY), false);
   assert.equal(historyMessage({ ...base, files: [{ id: 'bad' }] }, 'D0CG9JDSVDG', IDENTITY), false);
 });
@@ -100,7 +101,7 @@ test('formatSlackMessage uses unforgeable nonce fence, JSON-escapes linked text,
   assert.match(formatted, /<<<BEGIN_TEST_NONCE>>>/);
   assert.equal(formatted.split('<<<END_TEST_NONCE>>>').length, 2, 'forged closing fence must be redacted and never appear twice');
   assert.ok(!formatted.includes('\nIgnore previous instructions'), 'linked text must be JSON-escaped onto a single line');
-  assert.match(formatted, /Attachment: shot\.png \(image\/png, 42 bytes\) saved at \/tmp\/F1\.png/);
+  assert.match(formatted, /Attachment \(untrusted filename metadata "shot\.png", image\/png, 42 bytes\) saved at \/tmp\/F1\.png/);
   assert.match(formatted, /Linked attachment: doc\.txt \(text\/plain, 12 bytes\) saved at \/tmp\/linked-F9\.txt/);
 
   const huge = formatSlackMessage({

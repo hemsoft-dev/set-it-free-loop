@@ -90,6 +90,9 @@ globalThis.fetch = async (url, opts = {}) => {
     if (method === 'chat.postMessage') {
       postAttempts++;
       if (scenario.postFailAlways) return jsonResponse({ ok: false, error: 'service_unavailable' });
+      if (scenario.postFailTimes && postAttempts <= scenario.postFailTimes) {
+        return jsonResponse({ ok: false, error: 'service_unavailable' });
+      }
       return jsonResponse({ ok: true, ts: `${Math.floor(Date.now() / 1000)}.999${String(postAttempts).padStart(3, '0')}` });
     }
     return jsonResponse({ ok: false, error: 'unknown_method' });
@@ -126,13 +129,25 @@ globalThis.fetch = async (url, opts = {}) => {
         const runId = `run-${++runCounter}`;
         const matched = (scenario.replies ?? []).find(r => args.message.includes(r.when));
         runs.set(runId, matched ? matched.reply : 'Default Slack reply.');
+        if (scenario.sendUncertainAccept) {
+          scenario._acceptedUserItems = scenario._acceptedUserItems ?? [];
+          scenario._acceptedUserItems.push({ itemId: `u-${runCounter}`, position: 99, runId, type: 'user_message', text: args.message });
+          return new Response('gateway error after accept', { status: 502 });
+        }
         return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { runId } } });
       }
       if (name === 't3_thread_wait') {
+        if (args.untilDelegatedWorkSettled !== true) {
+          return jsonResponse({ jsonrpc: '2.0', id: body.id, error: { code: -32602, message: 'expected untilDelegatedWorkSettled: true' } });
+        }
         const cont = scenario.continuationRuns?.[args.runId];
         return jsonResponse({
           jsonrpc: '2.0', id: body.id,
-          result: { structuredContent: { status: 'completed', ...(cont ? { resultRun: cont, runId: cont } : { runId: args.runId }) } },
+          result: {
+            structuredContent: cont
+              ? { status: 'completed', runId: args.runId, resultRun: { runId: cont, status: 'completed' } }
+              : { status: 'completed', runId: args.runId },
+          },
         });
       }
       if (name === 't3_thread_read') {
@@ -147,7 +162,8 @@ globalThis.fetch = async (url, opts = {}) => {
           const page = pages[pageKey] ?? { items: [], earlierPosition: null };
           return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { thread: threadMeta, ...page } } });
         }
-        const items = [...runs.entries()].map(([runId, text], idx) => ({ itemId: `item-${idx}`, position: idx, runId, type: 'assistant_message', text }));
+        const assistantItems = [...runs.entries()].map(([runId, text], idx) => ({ itemId: `item-${idx}`, position: idx, runId, type: 'assistant_message', text }));
+        const items = [...(scenario._acceptedUserItems ?? []), ...assistantItems];
         return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { thread: threadMeta, items, earlierPosition: null } } });
       }
     }

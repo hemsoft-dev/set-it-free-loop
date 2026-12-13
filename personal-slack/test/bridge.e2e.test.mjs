@@ -64,6 +64,7 @@ async function runBridge(scenario, {
       PERSONAL_SLACK_CONF: conf,
       PERSONAL_SLACK_STATE: stateDir,
       PERSONAL_SLACK_WAIT_MS: '50',
+      PERSONAL_SLACK_RETRY_DELIVERY_MS: '150',
       PERSONAL_SLACK_RETRY_S: '0.01',
       FAKE_LOG: log,
       FAKE_SCENARIO: scenPath,
@@ -144,7 +145,7 @@ test('bridge admits only Franz DM, downloads attachments, reads linked Slack thr
   const sends = calls.filter(c => c.t3 === 't3_thread_send');
   assert.equal(sends.length, 3, output);
   assert.equal(sends[0].args.clientRequestId, `slack-${t1}`);
-  assert.match(sends[0].args.message, /Attachment: screen\.png \(image\/png, 16 bytes\) saved at .*FIMG1\.png/);
+  assert.match(sends[0].args.message, /Attachment \(untrusted filename metadata "screen\.png", image\/png, 16 bytes\) saved at .*FIMG1\.png/);
   assert.match(sends[1].args.message, /<<<BEGIN_UNTRUSTED_SLACK_[a-f0-9]{16}>>>/);
   assert.match(sends[1].args.message, /Can we deploy today\?/);
   assert.match(sends[1].args.message, /Linked attachment: notes\.txt \(text\/plain, 16 bytes\) saved at .*linked-FLINK1\.txt/);
@@ -248,7 +249,26 @@ test('reply reconciliation skips already-posted Slack parts on restart and prese
   assert.deepEqual(postedTexts, ['Part one'], 'part 0 must be reconciled via metadata, not reposted');
   assert.equal(resumed.state.pending, null);
 
-  // Case 2: Transient Slack failure keeps state.pending intact instead of discarding the reply.
+  // Case 2: Transient Slack failure retains pending and schedules automatic delivery retry on a quiet socket.
+  const retried = await runBridge({
+    postFailTimes: 1,
+  }, {
+    savedState: {
+      cursor: slackTsAt(past - 1000),
+      pending: {
+        ts: t1, threadTs: t1, threadId: 'thread-slack-1', runId: 'run-1',
+        reply: { outcome: 'completed', parts: ['Important reply'], posted: 0, retryAfterAt: null },
+      },
+      inbox: [],
+      threads: {},
+      done: [],
+    },
+    expectDone: 1,
+  });
+  assert.equal(retried.state.pending, null, 'scheduled retry must deliver and clear pending');
+  assert.equal(retried.calls.filter(c => c.slack === 'chat.postMessage').length, 2);
+
+  // Case 3: Persistent transient failure retains state.pending instead of discarding the reply.
   const deferred = await runBridge({
     postFailAlways: true,
   }, {
@@ -256,7 +276,7 @@ test('reply reconciliation skips already-posted Slack parts on restart and prese
       cursor: slackTsAt(past - 1000),
       pending: {
         ts: t1, threadTs: t1, threadId: 'thread-slack-1', runId: 'run-1',
-        reply: { outcome: 'completed', parts: ['Important reply'], posted: 0 },
+        reply: { outcome: 'completed', parts: ['Important reply'], posted: 0, retryAfterAt: null },
       },
       inbox: [],
       threads: {},
@@ -266,6 +286,35 @@ test('reply reconciliation skips already-posted Slack parts on restart and prese
   });
   assert.equal(deferred.state.pending?.ts, t1, 'transient Slack failure must retain pending reply');
   assert.equal(deferred.state.cursor, slackTsAt(past - 1000), 'cursor must not advance past undelivered reply');
+});
+
+test('uncertain T3 send recovers accepted run without replaying send, and catch-up scans replies on newly recovered roots', async () => {
+  const past = Date.now() - 5 * 60000;
+  const old = (s) => slackTsAt(past + s * 1000);
+  const { calls, state } = await runBridge({
+    sendUncertainAccept: true,
+    historyPages: [
+      { messages: [{ type: 'message', ts: old(10), user: 'U2XMZDPJ7', text: 'new root during downtime', reply_count: 1 }] },
+    ],
+    threadReplies: {
+      [old(10)]: [
+        { type: 'message', ts: old(10), user: 'U2XMZDPJ7', text: 'new root during downtime', reply_count: 1 },
+        { type: 'message', ts: old(15), thread_ts: old(10), user: 'U2XMZDPJ7', text: 'reply to new root' },
+      ],
+    },
+    replies: [
+      { when: 'new root during downtime', reply: 'Root answer.' },
+      { when: 'reply to new root', reply: 'Reply answer.' },
+    ],
+  }, {
+    savedState: { cursor: old(5), pending: null, inbox: [], threads: {}, done: [] },
+    expectDone: 2,
+  });
+  const sends = calls.filter(c => c.t3 === 't3_thread_send');
+  assert.equal(sends.length, 2, 'uncertain sends must reconcile via thread read, never replay');
+  const posts = calls.filter(c => c.slack === 'chat.postMessage').map(p => [p.params.thread_ts, p.params.text]);
+  assert.deepEqual(posts, [[old(10), 'Root answer.'], [old(10), 'Reply answer.']]);
+  assert.equal(state.threads[old(10)], old(15));
 });
 
 test('incomplete catch-up holds cursor advancement and duplicate live events at/below durable cursor are ignored', async () => {
@@ -299,6 +348,7 @@ test('doctor and startup fail closed on corrupt state, wrong project, missing T3
   assert.equal(parsed.projectId, 'proj-personal');
 
   await runBridge({}, { rawState: '{corrupt-json', expectExit: 3 });
+  await runBridge({}, { rawState: JSON.stringify({ cursor: '1700000000.000000', inbox: {}, done: [], threads: {}, pending: null }), expectExit: 3 });
   await runBridge({ threadProjectId: 'proj-chief' }, { args: ['--doctor'], expectExit: 3 });
   await runBridge({ t3Tools: ['t3_thread_send', 't3_thread_wait'] }, { args: ['--doctor'], expectExit: 3 });
   await runBridge({}, { envExtra: ['SLACK_DM_CHANNEL=DOTHER12345'], args: ['--doctor'], expectExit: 3 });
@@ -312,6 +362,6 @@ test('T3 401 AuthError posts actionable renewal notice and marks X without retry
   }, { expectDone: 1 });
   const posts = calls.filter(c => c.slack === 'chat.postMessage');
   assert.equal(posts.length, 1);
-  assert.match(posts[0].params.text, /t3-mcp-renew\.py/);
+  assert.match(posts[0].params.text, /T3_AUTH_FILE/);
   assert.ok(calls.some(c => c.slack === 'reactions.add' && c.params.name === 'x'));
 });

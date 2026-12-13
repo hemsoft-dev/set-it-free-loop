@@ -86,6 +86,7 @@ export function historyMessage(m, dm, identity) {
     !m.bot_id &&
     !m.app_id &&
     !m.hidden &&
+    !m.edited &&
     [undefined, 'file_share'].includes(m.subtype) &&
     /^\d+\.\d+$/.test(m.ts ?? '') &&
     typeof m.text === 'string' &&
@@ -163,10 +164,11 @@ export function formatSlackMessage({
   ];
 
   for (const f of files) {
+    const safeName = JSON.stringify(String(f.name ?? f.id));
     if (f.error) {
-      lines.push(`Attachment unavailable: ${f.id}${f.name ? ` (${f.name})` : ''}: ${f.error}`);
+      lines.push(`Attachment unavailable (untrusted filename metadata ${safeName}): ${f.id}: ${f.error}`);
     } else {
-      lines.push(`Attachment: ${f.name ?? f.id} (${f.mimetype ?? 'application/octet-stream'}, ${f.size} bytes) saved at ${f.path}`);
+      lines.push(`Attachment (untrusted filename metadata ${safeName}, ${f.mimetype ?? 'application/octet-stream'}, ${f.size} bytes) saved at ${f.path}`);
     }
   }
 
