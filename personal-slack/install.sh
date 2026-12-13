@@ -6,7 +6,7 @@ dir_src=$(cd "$(dirname "$0")" && pwd)
 dir_dst="$HOME/.local/lib/personal-slack"
 units="$HOME/.config/systemd/user"
 
-node --test "$dir_src"/test/*.test.mjs >/dev/null
+node --test "$dir_src"/test/*.test.mjs
 
 mkdir -p "$dir_dst"
 install -m 644 "$dir_src/bridge-lib.mjs" "$dir_dst/bridge-lib.mjs"

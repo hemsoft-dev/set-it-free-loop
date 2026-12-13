@@ -10,6 +10,7 @@ const SCOPES = 'im:history,im:read,im:write,files:read,reactions:write,chat:writ
 
 const runs = new Map(Object.entries(scenario.runs ?? {}));
 let runCounter = 0;
+let postAttempts = 0;
 
 function jsonResponse(body, { status = 200, headers = {} } = {}) {
   return new Response(JSON.stringify(body), {
@@ -47,7 +48,15 @@ globalThis.fetch = async (url, opts = {}) => {
     }
     if (method === 'conversations.history') {
       if (params.channel === 'D0CG9JDSVDG') {
-        return jsonResponse({ ok: true, messages: scenario.history ?? [] });
+        if (scenario.historyPages) {
+          const idx = params.cursor ? Number(params.cursor.replace('page-', '')) : 0;
+          const page = scenario.historyPages[idx];
+          if (!page) return jsonResponse({ ok: false, error: 'fatal_error' });
+          if (page.error) return jsonResponse({ ok: false, error: page.error });
+          const next = idx + 1 < scenario.historyPages.length ? `page-${idx + 1}` : '';
+          return jsonResponse({ ok: true, messages: page.messages, has_more: Boolean(next), response_metadata: { next_cursor: next } });
+        }
+        return jsonResponse({ ok: true, messages: scenario.history ?? [], has_more: false });
       }
       const linkedChannel = scenario.linkedChannels?.[params.channel] ?? [];
       const exact = linkedChannel.filter(m => m.ts === params.oldest && m.ts === params.latest);
@@ -55,7 +64,7 @@ globalThis.fetch = async (url, opts = {}) => {
     }
     if (method === 'conversations.replies') {
       if (params.channel === 'D0CG9JDSVDG') {
-        return jsonResponse({ ok: true, messages: scenario.threadReplies?.[params.ts] ?? [] });
+        return jsonResponse({ ok: true, messages: scenario.threadReplies?.[params.ts] ?? [], has_more: false });
       }
       const linkedThread = scenario.linkedThreads?.[`${params.channel}:${params.ts}`] ?? [];
       return jsonResponse({ ok: true, messages: linkedThread, has_more: false });
@@ -79,7 +88,9 @@ globalThis.fetch = async (url, opts = {}) => {
       return jsonResponse({ ok: true });
     }
     if (method === 'chat.postMessage') {
-      return jsonResponse({ ok: true, ts: `${Math.floor(Date.now() / 1000)}.999999` });
+      postAttempts++;
+      if (scenario.postFailAlways) return jsonResponse({ ok: false, error: 'service_unavailable' });
+      return jsonResponse({ ok: true, ts: `${Math.floor(Date.now() / 1000)}.999${String(postAttempts).padStart(3, '0')}` });
     }
     return jsonResponse({ ok: false, error: 'unknown_method' });
   }
@@ -95,7 +106,9 @@ globalThis.fetch = async (url, opts = {}) => {
 
   if (href === 'https://t3.test/mcp') {
     const body = JSON.parse(opts.body);
-    if (scenario.t3AuthError) return new Response('unauthorized', { status: 401 });
+    if (scenario.t3AuthError && body.method === 'tools/call' && body.params?.name !== 't3_thread_read') {
+      return new Response('unauthorized', { status: 401 });
+    }
     if (body.method === 'initialize') {
       return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18' } }, { headers: { 'mcp-session-id': 'sess-1' } });
     }
@@ -103,7 +116,8 @@ globalThis.fetch = async (url, opts = {}) => {
       return new Response('', { status: 202 });
     }
     if (body.method === 'tools/list') {
-      return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 't3_thread_send' }, { name: 't3_thread_wait' }, { name: 't3_thread_read' }] } });
+      const tools = (scenario.t3Tools ?? ['t3_thread_send', 't3_thread_wait', 't3_thread_read']).map((name) => ({ name }));
+      return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { tools } });
     }
     if (body.method === 'tools/call') {
       const { name, arguments: args } = body.params;
@@ -115,14 +129,26 @@ globalThis.fetch = async (url, opts = {}) => {
         return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { runId } } });
       }
       if (name === 't3_thread_wait') {
-        return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { status: 'completed' } } });
+        const cont = scenario.continuationRuns?.[args.runId];
+        return jsonResponse({
+          jsonrpc: '2.0', id: body.id,
+          result: { structuredContent: { status: 'completed', ...(cont ? { resultRun: cont, runId: cont } : { runId: args.runId }) } },
+        });
       }
       if (name === 't3_thread_read') {
         if ((args.maxCharsPerItem ?? 0) > 20000) {
           return jsonResponse({ jsonrpc: '2.0', id: body.id, error: { code: -32602, message: 'maxCharsPerItem exceeds 20000' } });
         }
+        const projectId = scenario.threadProjectId ?? 'proj-personal';
+        const threadMeta = { threadId: args.threadId, projectId, archived: Boolean(scenario.threadArchived) };
+        if (scenario.t3Pages?.[args.threadId]) {
+          const pages = scenario.t3Pages[args.threadId];
+          const pageKey = args.beforePosition === undefined ? 'newest' : String(args.beforePosition);
+          const page = pages[pageKey] ?? { items: [], earlierPosition: null };
+          return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { thread: threadMeta, ...page } } });
+        }
         const items = [...runs.entries()].map(([runId, text], idx) => ({ itemId: `item-${idx}`, position: idx, runId, type: 'assistant_message', text }));
-        return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { items, hasEarlier: false, hasMore: false } } });
+        return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { thread: threadMeta, items, earlierPosition: null } } });
       }
     }
   }

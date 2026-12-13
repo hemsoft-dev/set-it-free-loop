@@ -2,19 +2,21 @@
 // Personal Slack DM <-> T3 chat bridge for Franz. Runs on mini (systemd).
 //
 // Admits only Franz's verified DM (D0CG9JDSVDG) in workspace T1KAG2BV5.
-// Downloads direct DM attachments and reads explicitly authored relias-engineering.slack.com
-// permalinks (bounded, read-only), forwards each message to one long-lived T3 thread on mini,
-// waits for that turn, posts the final text back to the DM thread, and swaps ⏳ for ✅ or ❌.
+// Persists admitted events before Socket Mode ACK, downloads direct DM attachments,
+// reads explicitly authored relias-engineering.slack.com permalinks (bounded, read-only),
+// forwards each message to one verified personal T3 thread on mini, waits for that turn,
+// delivers the reply idempotently back to the DM thread, and swaps ⏳ for ✅ or ❌.
 //
 // Everything outside git:
 //   ~/.config/personal-slack/slack.env      SFL_APP_LEVEL_TOKEN, SFL_SLACK_BOT_USER_OAUTH_TOKEN,
-//                                           SFL_SLACK_USER_OAUTH_TOKEN, optional SLACK_DM_CHANNEL, T3_AUTH_FILE
-//   ~/.config/personal-slack/slack-thread   T3 thread id on mini
+//                                           SFL_SLACK_USER_OAUTH_TOKEN, T3_PROJECT_ID,
+//                                           optional T3_AUTH_FILE
+//   ~/.config/personal-slack/slack-thread   T3 thread id inside T3_PROJECT_ID on mini
 //   ~/.config/chief/t3-mcp.json             default T3 MCP sign-in (auto-renewed daily by chief-t3-mcp-renew.timer)
-//   ~/.local/state/personal-slack/bridge.json  catch-up cursor, tracked DM threads, turn in flight
-//   ~/.local/state/personal-slack/files/    downloaded DM & linked attachments (0600)
+//   ~/.local/state/personal-slack/bridge.json  durable inbox, pending run/reply, watermarks, done log
+//   ~/.local/state/personal-slack/files/    downloaded DM & linked attachments + full linked packets (0600)
 
-import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { Slack, SlackError, candidate } from './slack.mjs';
@@ -22,7 +24,7 @@ import { LINK_LIMITS, sourceLinks } from './linked.mjs';
 import { hash, requireThat } from './store.mjs';
 import {
   readEnv, slackTsNewer, slackTsAt, splitReply, finalReply,
-  historyMessage, trimTrackedThreads, formatSlackMessage,
+  historyMessage, trimTrackedThreads, trimDoneList, isAlreadyProcessed, formatSlackMessage,
 } from './bridge-lib.mjs';
 
 export const EXPECTED = Object.freeze({
@@ -32,7 +34,10 @@ export const EXPECTED = Object.freeze({
   bot: 'U0B4SG9L6UX',
   botId: 'B0B59QTAWPK',
   app: 'A0B627TMM6U',
+  dm: 'D0CG9JDSVDG',
 });
+
+const REQUIRED_T3_TOOLS = Object.freeze(['t3_thread_send', 't3_thread_wait', 't3_thread_read']);
 
 const HOME = homedir();
 const CONF = process.env.PERSONAL_SLACK_CONF || join(HOME, '.config', 'personal-slack');
@@ -44,8 +49,10 @@ const RETRY_S = process.env.PERSONAL_SLACK_RETRY_S
   ? process.env.PERSONAL_SLACK_RETRY_S.split(',').map(Number)
   : [5, 15, 30, 60, 120, 300, 300];
 const CATCH_UP_MS = 6 * 60 * 60 * 1000;
-const FATAL_SLACK_ERRORS = new Set([
+const MAX_HISTORY_PAGES = 10;
+const FATAL_ERRORS = new Set([
   'IdentityMismatch', 'MissingBotScopes', 'MissingDMOpenScope', 'NotOwnerDM',
+  'DMOverrideRefused', 'MissingT3Tools', 'PersonalThreadMismatch', 'CorruptStateFile',
   'invalid_auth', 'account_inactive', 'token_revoked', 'not_authed',
 ]);
 
@@ -59,13 +66,21 @@ catch { console.error(`missing ${join(CONF, 'slack.env')}`); process.exit(2); }
 const botToken = env.SFL_SLACK_BOT_USER_OAUTH_TOKEN;
 const userToken = env.SFL_SLACK_USER_OAUTH_TOKEN;
 const appToken = env.SFL_APP_LEVEL_TOKEN;
+const expectedProjectId = env.T3_PROJECT_ID || '';
 if (!botToken || !userToken || !appToken) {
   console.error('missing required Slack token(s) in slack.env');
   process.exit(2);
 }
+if (!expectedProjectId) {
+  console.error('missing T3_PROJECT_ID in slack.env');
+  process.exit(2);
+}
+if (env.SLACK_DM_CHANNEL && env.SLACK_DM_CHANNEL !== EXPECTED.dm) {
+  console.error(`SLACK_DM_CHANNEL must be ${EXPECTED.dm}`);
+  process.exit(3);
+}
 
 const AUTH_FILE = env.T3_AUTH_FILE ? resolve(CONF, env.T3_AUTH_FILE) : join(HOME, '.config/chief/t3-mcp.json');
-const configuredDM = env.SLACK_DM_CHANNEL || 'D0CG9JDSVDG';
 const threadId = () => {
   try { return readFileSync(join(CONF, 'slack-thread'), 'utf8').trim(); }
   catch { return ''; }
@@ -76,23 +91,51 @@ const slack = new Slack({ botToken, userToken, appToken });
 // --- state ------------------------------------------------------------------
 
 function loadState() {
+  if (!existsSync(STATE_FILE)) {
+    return { cursor: slackTsAt(Date.now()), pending: null, inbox: [], threads: {}, done: [] };
+  }
+  let parsed;
   try {
-    const parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-    if (parsed && typeof parsed === 'object') return parsed;
-  } catch { /* fresh start */ }
-  return { cursor: slackTsAt(Date.now()), pending: null, threads: {} };
+    parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+  } catch {
+    throw Object.assign(new Error('CorruptStateFile'), { code: 'CorruptStateFile' });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw Object.assign(new Error('CorruptStateFile'), { code: 'CorruptStateFile' });
+  }
+  return {
+    cursor: parsed.cursor ?? slackTsAt(Date.now()),
+    pending: parsed.pending ?? null,
+    inbox: Array.isArray(parsed.inbox) ? parsed.inbox : [],
+    threads: parsed.threads && typeof parsed.threads === 'object' ? parsed.threads : {},
+    done: Array.isArray(parsed.done) ? parsed.done : [],
+  };
 }
 
-const state = loadState();
-state.cursor ??= slackTsAt(Date.now());
-state.pending ??= null;
-state.threads ??= {};
+let state;
+let catchUpIncomplete = false;
 
 function saveState() {
   state.threads = trimTrackedThreads(state.threads);
+  state.done = trimDoneList(state.done);
   mkdirSync(dirname(STATE_FILE), { recursive: true, mode: 0o700 });
   writeFileSync(STATE_FILE + '.tmp', JSON.stringify(state), { mode: 0o600 });
   renameSync(STATE_FILE + '.tmp', STATE_FILE);
+}
+
+function compactEvent(event) {
+  return {
+    ts: event.ts,
+    ...(event.thread_ts ? { thread_ts: event.thread_ts } : {}),
+    text: event.text ?? '',
+    ...(Array.isArray(event.files) && event.files.length ? { files: event.files.map(f => ({ id: f.id, name: f.name })) } : {}),
+    ...(Array.isArray(event.blocks) && event.blocks.length ? { blocks: event.blocks } : {}),
+  };
+}
+
+function isQueuedOrPending(ts) {
+  if (state.pending?.ts === ts) return true;
+  return state.inbox.some(e => e.ts === ts);
 }
 
 // --- Slack helpers ----------------------------------------------------------
@@ -105,6 +148,10 @@ async function slackCall(fn) {
         await sleep(Math.max(1, Math.min(e.retryAfter || 5, 60)) * 1000 + 100);
         continue;
       }
+      if (e instanceof SlackError && !e.definite && attempt < 3) {
+        await sleep((attempt + 1) * 1000);
+        continue;
+      }
       throw e;
     }
   }
@@ -115,15 +162,86 @@ async function react(dm, ts, name, remove = false) {
   catch (e) { log(`reaction ${remove ? '-' : '+'}${name} on ${ts}: ${e.code ?? e.message}`); }
 }
 
-async function postReply(dm, text, threadTs) {
-  for (const part of splitReply(text)) {
-    await slackCall(() => slack.api('chat.postMessage', {
-      channel: dm,
-      text: part,
-      thread_ts: threadTs,
-      unfurl_links: false,
-      unfurl_media: false,
-    }));
+async function fetchAllPages(method, params, maxPages = MAX_HISTORY_PAGES) {
+  const messages = [];
+  let cursor;
+  const seen = new Set();
+  for (let p = 0; p < maxPages; p++) {
+    let page;
+    try {
+      page = await slackCall(() => slack.api(method, { ...params, ...(cursor ? { cursor } : {}) }));
+    } catch (e) {
+      log(`catch-up ${method}: ${e.code ?? e.message}`);
+      return { messages, complete: false };
+    }
+    if (!Array.isArray(page.messages)) return { messages, complete: false };
+    messages.push(...page.messages);
+    const next = page.response_metadata?.next_cursor || '';
+    if (!page.has_more && !next) return { messages, complete: true };
+    if (!next || seen.has(next)) return { messages, complete: false };
+    seen.add(next);
+    cursor = next;
+  }
+  return { messages, complete: false };
+}
+
+async function findPostedParts(dm, threadTs, sourceTs, runId) {
+  const found = new Set();
+  const res = await fetchAllPages('conversations.replies', {
+    channel: dm, ts: threadTs, limit: 100, include_all_metadata: true,
+  }, 5);
+  if (!res.complete) throw new SlackError('reconcile_incomplete');
+  for (const m of res.messages) {
+    if (m.bot_id !== EXPECTED.botId && m.user !== EXPECTED.bot) continue;
+    const meta = m.metadata;
+    if (
+      meta?.event_type === 'personal_slack_reply' &&
+      meta.event_payload?.source_ts === sourceTs &&
+      meta.event_payload?.run_id === runId &&
+      Number.isInteger(meta.event_payload?.part)
+    ) {
+      found.add(meta.event_payload.part);
+    }
+  }
+  return found;
+}
+
+async function deliverPendingReply(dm, pending, { reconcile = false } = {}) {
+  const reply = pending.reply;
+  const alreadyOnSlack = reconcile
+    ? await findPostedParts(dm, pending.threadTs, pending.ts, pending.runId)
+    : new Set();
+
+  for (let i = reply.posted ?? 0; i < reply.parts.length; i++) {
+    if (alreadyOnSlack.has(i)) {
+      reply.posted = i + 1;
+      saveState();
+      continue;
+    }
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await slack.api('chat.postMessage', {
+          channel: dm,
+          text: reply.parts[i],
+          thread_ts: pending.threadTs,
+          unfurl_links: false,
+          unfurl_media: false,
+          metadata: {
+            event_type: 'personal_slack_reply',
+            event_payload: { source_ts: pending.ts, run_id: pending.runId, part: i },
+          },
+        });
+        break;
+      } catch (e) {
+        if (e instanceof SlackError && e.code === 'ratelimited' && attempt < 4) {
+          await sleep(Math.max(1, Math.min(e.retryAfter || 5, 60)) * 1000 + 100);
+          continue;
+        }
+        throw e; // Never blindly resend chat.postMessage on uncertain transport errors; reconcile first.
+      }
+    }
+    reply.posted = i + 1;
+    saveState();
   }
 }
 
@@ -154,7 +272,7 @@ async function downloadDirectFiles(event) {
 async function readLinkedReferences(event, identity) {
   const links = sourceLinks(event);
   if (!links.references.length) {
-    return { linked: [], linkedErrors: links.errors, linkedIgnored: links.ignored };
+    return { linked: [], linkedErrors: links.errors, linkedIgnored: links.ignored, linkedPacketPath: null };
   }
   const dir = fileDirFor(event.ts);
   let remainingFiles = LINK_LIMITS.files;
@@ -192,7 +310,10 @@ async function readLinkedReferences(event, identity) {
     }
     linked.push({ ...result, downloadedFiles });
   }
-  return { linked, linkedErrors: links.errors, linkedIgnored: links.ignored };
+  const linkedPacketPath = join(dir, 'linked-reference.json');
+  writeFileSync(linkedPacketPath + '.tmp', JSON.stringify({ linked, linkedErrors: links.errors, linkedIgnored: links.ignored }, null, 2), { mode: 0o600 });
+  renameSync(linkedPacketPath + '.tmp', linkedPacketPath);
+  return { linked, linkedErrors: links.errors, linkedIgnored: links.ignored, linkedPacketPath };
 }
 
 // --- T3 MCP (streamable HTTP) -----------------------------------------------
@@ -233,7 +354,10 @@ async function mcpListTools() {
   });
   await mcp(auth, init.session, { jsonrpc: '2.0', method: 'notifications/initialized' });
   const { result } = await mcp(auth, init.session, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-  return result?.tools?.length ?? 0;
+  const names = (result?.tools ?? []).map((t) => t.name).filter((n) => typeof n === 'string');
+  const missing = REQUIRED_T3_TOOLS.filter((req) => !names.includes(req));
+  requireThat(missing.length === 0, 'MissingT3Tools');
+  return names;
 }
 
 async function tool(name, args) {
@@ -262,19 +386,34 @@ async function retrying(name, args) {
   }
 }
 
-async function waitAndReadRun(thread, runId) {
+async function verifyT3Thread(thread) {
+  requireThat(Boolean(thread), 'PersonalThreadMismatch');
+  const view = await tool('t3_thread_read', { threadId: thread, limit: 1, maxCharsPerItem: 1000 });
+  const t = view?.thread;
+  requireThat(
+    t?.threadId === thread && t?.projectId === expectedProjectId && !t?.archived,
+    'PersonalThreadMismatch',
+  );
+  return t;
+}
+
+async function waitAndReadRun(thread, initialRunId) {
   const deadline = Date.now() + TURN_LIMIT_MS;
-  let status;
+  let waitRes;
+  let activeRunId = initialRunId;
   for (;;) {
-    status = (await retrying('t3_thread_wait', { threadId: thread, runId, timeoutMs: WAIT_CHUNK_MS })).status;
-    if (['completed', 'failed', 'cancelled', 'interrupted', 'rolled_back'].includes(status)) break;
+    waitRes = await retrying('t3_thread_wait', { threadId: thread, runId: activeRunId, timeoutMs: WAIT_CHUNK_MS });
+    if (waitRes.resultRun) activeRunId = waitRes.resultRun;
+    else if (waitRes.runId) activeRunId = waitRes.runId;
+    if (['completed', 'failed', 'cancelled', 'interrupted', 'rolled_back'].includes(waitRes.status)) break;
     if (Date.now() > deadline) {
-      return { outcome: 'failed', text: 'Still working on this after an hour. Please check in later for the result.' };
+      return { outcome: 'failed', runId: activeRunId, text: 'Still working on this after an hour. Please check in later for the result.' };
     }
   }
-  if (status !== 'completed') {
-    return { outcome: 'failed', text: `Turn ended (${status}). Please send your message again.` };
+  if (waitRes.status !== 'completed') {
+    return { outcome: 'failed', runId: activeRunId, text: `Turn ended (${waitRes.status}). Please send your message again.` };
   }
+  const runIds = new Set([activeRunId, initialRunId]);
   let before;
   let last = null;
   for (let pageCount = 0; pageCount < 20; pageCount++) {
@@ -283,18 +422,21 @@ async function waitAndReadRun(thread, runId) {
       ...(before === undefined ? {} : { beforePosition: before }),
     });
     for (const item of page.items ?? []) {
-      if (item.runId === runId && item.type === 'assistant_message') {
-        if (!last || (item.position ?? 0) >= (last.position ?? 0)) last = item;
+      if (item.type === 'assistant_message' && runIds.has(item.runId)) {
+        const prefersNew = last && last.runId !== activeRunId && item.runId === activeRunId;
+        const samePriority = !last || (last.runId === item.runId && (item.position ?? 0) >= (last.position ?? 0));
+        if (!last || prefersNew || samePriority) last = item;
       }
     }
-    if (last || !page.hasEarlier) break;
-    if (page.earlierPosition == null || page.earlierPosition === before) throw new Error('T3 read cursor stuck');
+    if (last?.runId === activeRunId) break;
+    if (page.earlierPosition == null) break;
+    if (page.earlierPosition === before) throw new Error('T3 read cursor stuck');
     before = page.earlierPosition;
   }
   let text = last?.text ?? '';
   if (last?.textTruncated) {
     if (!last.itemId || last.nextTextOffset == null) {
-      return { outcome: 'failed', text: 'That answer was too long to relay. Please ask for a shorter one.' };
+      return { outcome: 'failed', runId: activeRunId, text: 'That answer was too long to relay. Please ask for a shorter one.' };
     }
     let offset = last.nextTextOffset;
     let truncated = true;
@@ -312,17 +454,25 @@ async function waitAndReadRun(thread, runId) {
       }
     }
     if (truncated) {
-      return { outcome: 'failed', text: 'That answer was too long to relay. Please ask for a shorter one.' };
+      return { outcome: 'failed', runId: activeRunId, text: 'That answer was too long to relay. Please ask for a shorter one.' };
     }
   }
   const reply = finalReply(text);
   if (!reply.text) reply.text = 'Finished without a reply. Please send your message again.';
-  return reply;
+  return { ...reply, runId: activeRunId };
 }
 
 // --- turn lifecycle ---------------------------------------------------------
 
 function recordProgress(ts, threadTs) {
+  state.done.push(ts);
+  if (catchUpIncomplete) return;
+  const hasOlderInbox = state.inbox.some((e) => {
+    const eRoot = e.thread_ts || e.ts;
+    if (threadTs && threadTs !== ts) return eRoot === threadTs && slackTsNewer(ts, e.ts);
+    return (!e.thread_ts || e.thread_ts === e.ts) && slackTsNewer(ts, e.ts);
+  });
+  if (hasOlderInbox) return;
   if (threadTs && threadTs !== ts) {
     const prev = state.threads[threadTs];
     if (!prev || slackTsNewer(ts, prev)) state.threads[threadTs] = ts;
@@ -345,147 +495,208 @@ const handled = new Set();
 let chain = Promise.resolve();
 const enqueue = (fn) => { chain = chain.then(fn).catch((e) => log('queue:', e.message)); };
 
-async function finishPending(dm) {
+async function finishPending(dm, { reconcile = true } = {}) {
   const pending = state.pending;
   if (!pending) return;
   handled.add(pending.ts);
-  const thread = threadId();
-  let reply;
-  try {
-    reply = thread
-      ? await waitAndReadRun(thread, pending.runId)
-      : { outcome: 'failed', text: 'Slack assistant thread is not configured yet.' };
-  } catch (e) {
-    log(`resume ${pending.ts}: ${e.message}`);
-    reply = errorReply(e);
+  const targetThread = pending.threadId || threadId();
+  if (!pending.reply) {
+    let reply;
+    try {
+      reply = targetThread
+        ? await waitAndReadRun(targetThread, pending.runId)
+        : { outcome: 'failed', runId: pending.runId, text: 'Slack assistant thread is not configured yet.' };
+    } catch (e) {
+      log(`resume ${pending.ts}: ${e.message}`);
+      reply = { ...errorReply(e), runId: pending.runId };
+    }
+    if (reply.runId) pending.runId = reply.runId;
+    pending.reply = { outcome: reply.outcome, parts: splitReply(reply.text), posted: 0 };
+    saveState();
   }
-  let posted = true;
-  try { await postReply(dm, reply.text, pending.threadTs); }
-  catch (e) { posted = false; log(`reply to ${pending.ts}: ${e.message}`); }
+
+  try {
+    await deliverPendingReply(dm, pending, { reconcile });
+  } catch (e) {
+    log(`reply delivery deferred for ${pending.ts}: ${e.code ?? e.message}`);
+    if (!(e instanceof SlackError && e.definite)) return; // keep state.pending intact for retry on reconnect/restart
+    await react(dm, pending.ts, 'hourglass_flowing_sand', true);
+    await react(dm, pending.ts, 'x');
+    state.inbox = state.inbox.filter((item) => item.ts !== pending.ts);
+    state.pending = null;
+    recordProgress(pending.ts, pending.threadTs);
+    saveState();
+    return;
+  }
+
+  const outcome = pending.reply.outcome;
   await react(dm, pending.ts, 'hourglass_flowing_sand', true);
-  await react(dm, pending.ts, posted && reply.outcome === 'completed' ? 'white_check_mark' : 'x');
+  await react(dm, pending.ts, outcome === 'completed' ? 'white_check_mark' : 'x');
+  state.inbox = state.inbox.filter((item) => item.ts !== pending.ts);
   state.pending = null;
   recordProgress(pending.ts, pending.threadTs);
   saveState();
-  log(`resumed and answered ${pending.ts} (${posted ? reply.outcome : 'post_failed'})`);
+  log(`answered ${pending.ts} (${outcome})`);
 }
 
-async function handle(event, dm, identity) {
-  if (handled.has(event.ts)) return;
-  handled.add(event.ts);
+async function processInboxEvent(event, dm, identity) {
   const replyThread = event.thread_ts || event.ts;
+  if (state.pending) {
+    await finishPending(dm, { reconcile: true });
+    if (state.pending) return; // reply delivery still pending retry
+  }
+  if (isAlreadyProcessed(event.ts, replyThread, state)) {
+    state.inbox = state.inbox.filter((item) => item.ts !== event.ts);
+    saveState();
+    return;
+  }
+  handled.add(event.ts);
   await react(dm, event.ts, 'hourglass_flowing_sand');
   let reply;
+  let usedThread = '';
+  let usedRunId = `local-${event.ts}`;
   try {
     const thread = threadId();
-    if (!thread) {
-      reply = { outcome: 'failed', text: 'Slack assistant thread is not configured yet.' };
-    } else {
-      const files = await downloadDirectFiles(event);
-      const { linked, linkedErrors, linkedIgnored } = await readLinkedReferences(event, identity);
-      const text = formatSlackMessage({ event, dm, files, linked, linkedErrors, linkedIgnored });
-      const sent = await retrying('t3_thread_send', {
-        threadId: thread, message: text, mode: 'queue', clientRequestId: `slack-${event.ts}`,
-      });
-      if (!sent.runId) throw new Error('T3 returned no run id');
-      state.pending = { ts: event.ts, threadTs: replyThread, runId: sent.runId };
-      saveState();
-      reply = await waitAndReadRun(thread, sent.runId);
+    await verifyT3Thread(thread);
+    usedThread = thread;
+    const files = await downloadDirectFiles(event);
+    const { linked, linkedErrors, linkedIgnored, linkedPacketPath } = await readLinkedReferences(event, identity);
+    const text = formatSlackMessage({ event, dm, files, linked, linkedErrors, linkedIgnored, linkedPacketPath });
+    const sent = await retrying('t3_thread_send', {
+      threadId: thread, message: text, mode: 'queue', clientRequestId: `slack-${event.ts}`,
+    });
+    if (!sent.runId) throw new Error('T3 returned no run id');
+    usedRunId = sent.runId;
+    state.pending = { ts: event.ts, threadTs: replyThread, threadId: thread, runId: sent.runId, reply: null };
+    saveState();
+    reply = await waitAndReadRun(thread, sent.runId);
+    if (reply.runId) {
+      usedRunId = reply.runId;
+      state.pending.runId = reply.runId;
     }
   } catch (e) {
-    log(`turn for ${event.ts}: ${e.message}`);
+    log(`turn for ${event.ts}: ${e.code ?? e.message}`);
     reply = errorReply(e);
   }
-  let posted = true;
-  try { await postReply(dm, reply.text, replyThread); }
-  catch (e) { posted = false; log(`reply to ${event.ts}: ${e.message}`); }
-  await react(dm, event.ts, 'hourglass_flowing_sand', true);
-  await react(dm, event.ts, posted && reply.outcome === 'completed' ? 'white_check_mark' : 'x');
-  state.pending = null;
-  recordProgress(event.ts, replyThread);
+  if (!state.pending) {
+    state.pending = { ts: event.ts, threadTs: replyThread, threadId: usedThread, runId: usedRunId, reply: null };
+  }
+  state.pending.reply = { outcome: reply.outcome, parts: splitReply(reply.text), posted: 0 };
   saveState();
-  log(`answered ${event.ts} (${posted ? reply.outcome : 'post_failed'})`);
+  await finishPending(dm, { reconcile: false });
+}
+
+async function drainInbox(dm, identity) {
+  if (state.pending) {
+    await finishPending(dm, { reconcile: true });
+    if (state.pending) return;
+  }
+  while (state.inbox.length) {
+    state.inbox.sort((a, b) => (slackTsNewer(a.ts, b.ts) ? 1 : slackTsNewer(b.ts, a.ts) ? -1 : 0));
+    const next = state.inbox[0];
+    await processInboxEvent(next, dm, identity);
+    if (state.pending) return; // deferred reply; wait for reconnect
+  }
 }
 
 // --- catch-up ---------------------------------------------------------------
 
 async function catchUp(dm, identity) {
+  if (state.pending) {
+    await finishPending(dm, { reconcile: true });
+    if (state.pending) return;
+  }
   const floor = slackTsAt(Date.now() - CATCH_UP_MS);
   const topAfter = slackTsNewer(state.cursor, floor) ? state.cursor : floor;
-  const missed = [];
-  const seen = new Set();
+  let allComplete = true;
+  let added = 0;
 
-  const hist = await slackCall(() => slack.api('conversations.history', {
+  const hist = await fetchAllPages('conversations.history', {
     channel: dm, oldest: topAfter, inclusive: false, limit: 100,
-  })).catch((e) => { log(`catch-up history: ${e.code ?? e.message}`); return { messages: [] }; });
+  });
+  if (!hist.complete) allComplete = false;
 
-  for (const m of hist.messages ?? []) {
-    if (historyMessage(m, dm, identity) && slackTsNewer(m.ts, topAfter) && !seen.has(m.ts) && !handled.has(m.ts)) {
-      seen.add(m.ts);
-      missed.push({ ...m, channel: dm });
+  for (const m of hist.messages) {
+    if (
+      historyMessage(m, dm, identity) &&
+      slackTsNewer(m.ts, topAfter) &&
+      !isAlreadyProcessed(m.ts, m.thread_ts || m.ts, state) &&
+      !isQueuedOrPending(m.ts)
+    ) {
+      state.inbox.push(compactEvent(m));
+      added++;
     }
   }
 
   for (const [rootTs, lastTs] of Object.entries(state.threads)) {
     const after = slackTsNewer(lastTs, floor) ? lastTs : floor;
-    const replies = await slackCall(() => slack.api('conversations.replies', {
+    const replies = await fetchAllPages('conversations.replies', {
       channel: dm, ts: rootTs, oldest: after, inclusive: false, limit: 100,
-    })).catch(() => ({ messages: [] }));
-    for (const m of replies.messages ?? []) {
+    });
+    if (!replies.complete) allComplete = false;
+    for (const m of replies.messages) {
       if (m.ts === rootTs) continue;
-      if (historyMessage(m, dm, identity) && slackTsNewer(m.ts, after) && !seen.has(m.ts) && !handled.has(m.ts)) {
-        seen.add(m.ts);
-        missed.push({ ...m, channel: dm, thread_ts: m.thread_ts ?? rootTs });
+      const threadTs = m.thread_ts ?? rootTs;
+      if (
+        historyMessage(m, dm, identity) &&
+        slackTsNewer(m.ts, after) &&
+        !isAlreadyProcessed(m.ts, threadTs, state) &&
+        !isQueuedOrPending(m.ts)
+      ) {
+        state.inbox.push(compactEvent({ ...m, thread_ts: threadTs }));
+        added++;
       }
     }
   }
 
-  missed.sort((a, b) => (slackTsNewer(a.ts, b.ts) ? 1 : slackTsNewer(b.ts, a.ts) ? -1 : 0));
-  if (missed.length) log(`catching up on ${missed.length} message(s)`);
-  for (const m of missed) enqueue(() => handle(m, dm, identity));
+  catchUpIncomplete = !allComplete;
+  if (added) {
+    saveState();
+    log(`catching up on ${added} message(s)${catchUpIncomplete ? ' (scan incomplete; cursor held)' : ''}`);
+  }
+  await drainInbox(dm, identity);
 }
 
 // --- startup & Socket Mode loop --------------------------------------------
 
 async function verifyStartup() {
-  let dm = configuredDM;
-  const identity = await slackCall(() => slack.identity(EXPECTED, { needsDMOpen: !dm }));
-  if (!dm) {
-    const opened = await slackCall(() => slack.api('conversations.open', { users: identity.user, return_im: true }));
-    requireThat(/^D[A-Z0-9]+$/.test(opened.channel?.id ?? ''), 'NotOwnerDM');
-    dm = opened.channel.id;
-  }
+  const dm = EXPECTED.dm;
+  const identity = await slackCall(() => slack.identity(EXPECTED, { needsDMOpen: false }));
   await slackCall(() => slack.verifyDM(dm, identity));
-  return { dm, identity };
+  const tools = await mcpListTools();
+  const thread = threadId();
+  const verifiedThread = await verifyT3Thread(thread);
+  return { dm, identity, tools, thread: verifiedThread };
 }
 
 async function runDoctor() {
-  const { dm, identity } = await verifyStartup();
-  const tools = await mcpListTools();
-  const thread = threadId();
+  const { dm, identity, tools, thread } = await verifyStartup();
   console.log(JSON.stringify({
     ok: true,
     identity,
     dm,
     t3AuthFile: AUTH_FILE,
-    t3Tools: tools,
-    threadConfigured: Boolean(thread),
+    t3Tools: tools.length,
+    requiredToolsPresent: REQUIRED_T3_TOOLS,
+    threadId: thread.threadId,
+    projectId: thread.projectId,
   }, null, 2));
 }
 
 async function runBridge() {
   let startup;
   try {
+    state = loadState();
     startup = await verifyStartup();
   } catch (e) {
     const code = e.code ?? e.message;
     console.error(`startup verification failed: ${code}`);
-    process.exit(FATAL_SLACK_ERRORS.has(code) ? 3 : 1);
+    process.exit(FATAL_ERRORS.has(code) ? 3 : 1);
   }
 
   const { dm, identity } = startup;
   saveState();
-  log(`personal-slack bridge starting: dm=${dm}, thread=${threadId() || '(unset)'}`);
+  log(`personal-slack bridge starting: dm=${dm}, thread=${threadId()}`);
 
   let stopped = false;
   let socket = null;
@@ -493,7 +704,7 @@ async function runBridge() {
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
 
-  if (state.pending) enqueue(() => finishPending(dm));
+  if (state.pending || state.inbox.length) enqueue(() => drainInbox(dm, identity));
 
   while (!stopped) {
     try {
@@ -531,14 +742,26 @@ async function runBridge() {
             return;
           }
           if (!hello) return;
-          if (typeof message.envelope_id === 'string') {
-            socket.send(JSON.stringify({ envelope_id: message.envelope_id }));
-          }
           if (message.type === 'events_api') {
             const payload = message.payload;
             if (candidate(payload, identity) && payload.event.channel === dm) {
-              enqueue(() => handle(payload.event, dm, identity));
+              const evt = payload.event;
+              const replyThread = evt.thread_ts || evt.ts;
+              if (!isAlreadyProcessed(evt.ts, replyThread, state) && !isQueuedOrPending(evt.ts)) {
+                try {
+                  state.inbox.push(compactEvent(evt));
+                  saveState();
+                } catch (err) {
+                  log(`state save failed before ACK: ${err.message}`);
+                  socket.close();
+                  return;
+                }
+                enqueue(() => drainInbox(dm, identity));
+              }
             }
+          }
+          if (typeof message.envelope_id === 'string') {
+            socket.send(JSON.stringify({ envelope_id: message.envelope_id }));
           }
         };
         socket.onclose = () => { clearTimeout(deadline); resolveConn(); };
@@ -546,8 +769,8 @@ async function runBridge() {
       });
     } catch (e) {
       const code = e.code ?? e.message;
-      if (FATAL_SLACK_ERRORS.has(code)) {
-        console.error(`fatal Slack error: ${code}`);
+      if (FATAL_ERRORS.has(code)) {
+        console.error(`fatal error: ${code}`);
         process.exit(3);
       }
       log(`socket loop error: ${code}`);
@@ -560,7 +783,7 @@ async function runBridge() {
 if (process.argv.includes('--doctor')) {
   runDoctor().catch((e) => {
     console.error(JSON.stringify({ ok: false, error: e.code ?? e.message }));
-    process.exit(FATAL_SLACK_ERRORS.has(e.code ?? e.message) ? 3 : 1);
+    process.exit(FATAL_ERRORS.has(e.code ?? e.message) ? 3 : 1);
   });
 } else {
   runBridge();

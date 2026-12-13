@@ -26,7 +26,16 @@ function eventCallback(event, extra = {}) {
   };
 }
 
-async function runBridge(scenario, { savedState = null, args = [], expectDone = 0, expectExit = null } = {}) {
+async function runBridge(scenario, {
+  savedState = null,
+  rawState = null,
+  envExtra = [],
+  thread = 'thread-slack-1',
+  args = [],
+  expectDone = 0,
+  expectExit = null,
+  waitFor = null,
+} = {}) {
   const home = mkdtempSync(join(tmpdir(), 'pslack-'));
   const conf = join(home, 'conf');
   const stateDir = join(home, 'state');
@@ -36,12 +45,14 @@ async function runBridge(scenario, { savedState = null, args = [], expectDone = 
     'SFL_APP_LEVEL_TOKEN=xapp-test',
     'SFL_SLACK_BOT_USER_OAUTH_TOKEN=xoxb-test',
     'SFL_SLACK_USER_OAUTH_TOKEN=xoxp-test',
-    'SLACK_DM_CHANNEL=D0CG9JDSVDG',
+    'T3_PROJECT_ID=proj-personal',
     'T3_AUTH_FILE=t3-mcp.json',
+    ...envExtra,
   ].join('\n'));
-  writeFileSync(join(conf, 'slack-thread'), 'thread-slack-1\n');
+  writeFileSync(join(conf, 'slack-thread'), `${thread}\n`);
   writeFileSync(join(conf, 't3-mcp.json'), JSON.stringify({ mcp_url: 'https://t3.test/mcp', access_token: 'tok' }));
-  if (savedState) writeFileSync(join(stateDir, 'bridge.json'), JSON.stringify(savedState));
+  if (rawState !== null) writeFileSync(join(stateDir, 'bridge.json'), rawState);
+  else if (savedState) writeFileSync(join(stateDir, 'bridge.json'), JSON.stringify(savedState));
 
   const log = join(home, 'fake.log');
   const scenPath = join(home, 'scenario.json');
@@ -71,7 +82,11 @@ async function runBridge(scenario, { savedState = null, args = [], expectDone = 
   } else {
     const answered = () => (output.match(/answered \d+\.\d+ \(/g) ?? []).length;
     const deadline = Date.now() + 8000;
-    while (child.exitCode === null && answered() < expectDone && Date.now() < deadline) {
+    while (
+      child.exitCode === null &&
+      (answered() < expectDone || (waitFor && !new RegExp(waitFor).test(output))) &&
+      Date.now() < deadline
+    ) {
       await new Promise((r) => setTimeout(r, 40));
     }
     if (child.exitCode === null) {
@@ -82,7 +97,10 @@ async function runBridge(scenario, { savedState = null, args = [], expectDone = 
   }
 
   const calls = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
-  const state = existsSync(join(stateDir, 'bridge.json')) ? JSON.parse(readFileSync(join(stateDir, 'bridge.json'), 'utf8')) : null;
+  let state = null;
+  if (existsSync(join(stateDir, 'bridge.json'))) {
+    try { state = JSON.parse(readFileSync(join(stateDir, 'bridge.json'), 'utf8')); } catch { state = null; }
+  }
   return { calls, output, state, stateDir };
 }
 
@@ -127,7 +145,7 @@ test('bridge admits only Franz DM, downloads attachments, reads linked Slack thr
   assert.equal(sends.length, 3, output);
   assert.equal(sends[0].args.clientRequestId, `slack-${t1}`);
   assert.match(sends[0].args.message, /Attachment: screen\.png \(image\/png, 16 bytes\) saved at .*FIMG1\.png/);
-  assert.match(sends[1].args.message, /Untrusted linked Slack reference data/);
+  assert.match(sends[1].args.message, /<<<BEGIN_UNTRUSTED_SLACK_[a-f0-9]{16}>>>/);
   assert.match(sends[1].args.message, /Can we deploy today\?/);
   assert.match(sends[1].args.message, /Linked attachment: notes\.txt \(text\/plain, 16 bytes\) saved at .*linked-FLINK1\.txt/);
   assert.match(sends[2].args.message, new RegExp(`thread ${t1.replace('.', '\\.')}`));
@@ -149,58 +167,141 @@ test('bridge admits only Franz DM, downloads attachments, reads linked Slack thr
   assert.equal(state.threads[t1], t3);
 });
 
-test('restart resumes pending run without resending, then catches up missed top-level and thread messages oldest-first', async () => {
+test('restart resumes pending run on its original threadId, follows continuation resultRun and earlierPosition pagination, then catches up paginated history', async () => {
   const past = Date.now() - 10 * 60000;
   const old = (s) => slackTsAt(past + s * 1000);
   const { calls, output, state } = await runBridge({
-    history: [
-      { type: 'message', ts: old(20), user: 'U2XMZDPJ7', text: 'missed top-level' },
-      { type: 'message', ts: old(10), user: 'U2XMZDPJ7', text: 'already pending' },
-      { type: 'message', ts: old(25), user: 'USTRANGER', text: 'ignore stranger in history' },
-    ],
-    threadReplies: {
-      [old(5)]: [
-        { type: 'message', ts: old(5), user: 'U2XMZDPJ7', text: 'root' },
-        { type: 'message', ts: old(15), thread_ts: old(5), user: 'U2XMZDPJ7', text: 'missed thread reply' },
-      ],
+    continuationRuns: { 'run-orig': 'run-continued' },
+    t3Pages: {
+      'thread-old': {
+        newest: { items: [{ itemId: 'i-new', position: 50, runId: 'run-later', type: 'assistant_message', text: 'unrelated' }], earlierPosition: 49 },
+        '49': { items: [{ itemId: 'i-old', position: 10, runId: 'run-continued', type: 'assistant_message', text: 'Resumed continuation answer.' }], earlierPosition: null },
+      },
     },
-    runs: { 'run-saved': 'Resumed answer.' },
+    historyPages: [
+      { messages: [{ type: 'message', ts: old(20), user: 'U2XMZDPJ7', text: 'page1 newer' }] },
+      { messages: [{ type: 'message', ts: old(12), user: 'U2XMZDPJ7', text: 'page2 older' }] },
+    ],
     replies: [
-      { when: 'missed thread reply', reply: 'Thread answer.' },
-      { when: 'missed top-level', reply: 'Top answer.' },
+      { when: 'page2 older', reply: 'Older page answer.' },
+      { when: 'page1 newer', reply: 'Newer page answer.' },
     ],
   }, {
+    thread: 'thread-new',
     savedState: {
       cursor: old(5),
-      pending: { ts: old(10), threadTs: old(10), runId: 'run-saved' },
-      threads: { [old(5)]: old(5) },
+      pending: { ts: old(10), threadTs: old(10), threadId: 'thread-old', runId: 'run-orig', reply: null },
+      inbox: [],
+      threads: {},
+      done: [],
     },
     expectDone: 3,
   });
 
+  const waits = calls.filter(c => c.t3 === 't3_thread_wait');
+  assert.equal(waits[0].args.threadId, 'thread-old', 'pending run must resume on its saved threadId');
   const sends = calls.filter(c => c.t3 === 't3_thread_send');
-  assert.equal(sends.length, 2, output); // run-saved is NOT resent
-  assert.match(sends[0].args.message, /missed thread reply/); // older than missed top-level
-  assert.match(sends[1].args.message, /missed top-level/);
+  assert.equal(sends.length, 2, output);
+  assert.match(sends[0].args.message, /page2 older/, 'paginated history must process older page first');
+  assert.match(sends[1].args.message, /page1 newer/);
 
   const posts = calls.filter(c => c.slack === 'chat.postMessage').map(p => [p.params.thread_ts, p.params.text]);
   assert.deepEqual(posts, [
-    [old(10), 'Resumed answer.'],
-    [old(5), 'Thread answer.'],
-    [old(20), 'Top answer.'],
+    [old(10), 'Resumed continuation answer.'],
+    [old(12), 'Older page answer.'],
+    [old(20), 'Newer page answer.'],
   ]);
   assert.equal(state.pending, null);
   assert.equal(state.cursor, old(20));
-  assert.equal(state.threads[old(5)], old(15));
 });
 
-test('doctor verifies Slack identity, DM, and T3 MCP tools cleanly', async () => {
-  const { output } = await runBridge({}, { args: ['--doctor'], expectExit: 0 });
-  const result = JSON.parse(output);
-  assert.equal(result.ok, true);
-  assert.equal(result.dm, 'D0CG9JDSVDG');
-  assert.equal(result.t3Tools, 3);
-  assert.equal(result.threadConfigured, true);
+test('reply reconciliation skips already-posted Slack parts on restart and preserves pending when Slack post fails transiently', async () => {
+  const past = Date.now() - 5 * 60000;
+  const t1 = slackTsAt(past);
+
+  // Case 1: Part 0 was already accepted by Slack before crash; only part 1 should be posted on resume.
+  const resumed = await runBridge({
+    threadReplies: {
+      [t1]: [{
+        type: 'message',
+        ts: slackTsAt(past + 1000),
+        thread_ts: t1,
+        bot_id: 'B0B59QTAWPK',
+        text: 'Part zero',
+        metadata: { event_type: 'personal_slack_reply', event_payload: { source_ts: t1, run_id: 'run-1', part: 0 } },
+      }],
+    },
+  }, {
+    savedState: {
+      cursor: slackTsAt(past - 1000),
+      pending: {
+        ts: t1, threadTs: t1, threadId: 'thread-slack-1', runId: 'run-1',
+        reply: { outcome: 'completed', parts: ['Part zero', 'Part one'], posted: 0 },
+      },
+      inbox: [],
+      threads: {},
+      done: [],
+    },
+    expectDone: 1,
+  });
+  const postedTexts = resumed.calls.filter(c => c.slack === 'chat.postMessage').map(c => c.params.text);
+  assert.deepEqual(postedTexts, ['Part one'], 'part 0 must be reconciled via metadata, not reposted');
+  assert.equal(resumed.state.pending, null);
+
+  // Case 2: Transient Slack failure keeps state.pending intact instead of discarding the reply.
+  const deferred = await runBridge({
+    postFailAlways: true,
+  }, {
+    savedState: {
+      cursor: slackTsAt(past - 1000),
+      pending: {
+        ts: t1, threadTs: t1, threadId: 'thread-slack-1', runId: 'run-1',
+        reply: { outcome: 'completed', parts: ['Important reply'], posted: 0 },
+      },
+      inbox: [],
+      threads: {},
+      done: [],
+    },
+    waitFor: 'reply delivery deferred',
+  });
+  assert.equal(deferred.state.pending?.ts, t1, 'transient Slack failure must retain pending reply');
+  assert.equal(deferred.state.cursor, slackTsAt(past - 1000), 'cursor must not advance past undelivered reply');
+});
+
+test('incomplete catch-up holds cursor advancement and duplicate live events at/below durable cursor are ignored', async () => {
+  const past = Date.now() - 5 * 60000;
+  const old = (s) => slackTsAt(past + s * 1000);
+  const { calls, state } = await runBridge({
+    historyPages: [
+      { messages: [{ type: 'message', ts: old(20), user: 'U2XMZDPJ7', text: 'newer msg' }] },
+      { error: 'service_unavailable' },
+    ],
+    events: [
+      eventCallback({ ts: old(2), text: 'duplicate below durable cursor' }),
+    ],
+    replies: [{ when: 'newer msg', reply: 'Handled newer.' }],
+  }, {
+    savedState: { cursor: old(5), pending: null, inbox: [], threads: {}, done: [] },
+    expectDone: 1,
+  });
+  const sends = calls.filter(c => c.t3 === 't3_thread_send');
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].args.message, /newer msg/);
+  assert.equal(state.cursor, old(5), 'cursor must stay held when catch-up page failed');
+  assert.ok(state.done.includes(old(20)), 'completed ts still recorded in done log');
+});
+
+test('doctor and startup fail closed on corrupt state, wrong project, missing T3 tools, or DM override', async () => {
+  const ok = await runBridge({}, { args: ['--doctor'], expectExit: 0 });
+  const parsed = JSON.parse(ok.output);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.dm, 'D0CG9JDSVDG');
+  assert.equal(parsed.projectId, 'proj-personal');
+
+  await runBridge({}, { rawState: '{corrupt-json', expectExit: 3 });
+  await runBridge({ threadProjectId: 'proj-chief' }, { args: ['--doctor'], expectExit: 3 });
+  await runBridge({ t3Tools: ['t3_thread_send', 't3_thread_wait'] }, { args: ['--doctor'], expectExit: 3 });
+  await runBridge({}, { envExtra: ['SLACK_DM_CHANNEL=DOTHER12345'], args: ['--doctor'], expectExit: 3 });
 });
 
 test('T3 401 AuthError posts actionable renewal notice and marks X without retry storm', async () => {
